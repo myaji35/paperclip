@@ -86,6 +86,42 @@ describe("Paperclip Runner task requirements", () => {
   }
   const retryBody = { failedRunId: failedChatRunId, reason: "retry_failed_run" };
 
+  it.each([{}, { source: "on_demand", triggerDetail: "manual", payload: {} },
+    { payload: { issueId: " ", taskId: null, taskKey: 123 } }])(
+    "rejects a taskless manual Runner wakeup: %j", async body => {
+      const res = await post("wakeup", body);
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
+      expect(res.body).toMatchObject({
+        error: "업무가 없는 실행은 Paperclip Runner 에서 할 수 없습니다. 업무를 배정하거나 업무 화면에서 실행하세요.",
+        details: { code: "paperclip_runner_wakeup_requires_task" },
+      });
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+
+  it.each(["issueId", "taskId", "taskKey"])("allows Runner wakeup with payload.%s", async key => {
+    const payload = { [key]: failedChatIssueId };
+    const res = await post("wakeup", { payload });
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(routeAgentId, expect.objectContaining({ payload }));
+  });
+
+  it.each(["timer", "assignment", "automation"])("preserves %s Runner wakeups with task context", async source => {
+    const payload = { issueId: failedChatIssueId };
+    const res = await post("wakeup", { source, triggerDetail: "system", payload });
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(routeAgentId,
+      expect.objectContaining({ source, payload }));
+  });
+
+  it("preserves taskless manual wakeup for another adapter", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      id: routeAgentId, companyId: "company-1", adapterType: "codex_local",
+    });
+    const res = await post("wakeup", {});
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects a taskless exact retry even with caller-supplied task markers", async () => {
     const res = await post("wakeup", { ...retryBody, payload: { issueId: failedChatIssueId } });
     expect(res.status, JSON.stringify(res.body)).toBe(400);

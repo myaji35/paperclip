@@ -5937,6 +5937,19 @@ export function agentRoutes(
       return;
     }
 
+    if (agent.adapterType === "paperclip_runner" && !req.body.failedRunId &&
+        (opts.source ?? "on_demand") === "on_demand" &&
+        (req.body.triggerDetail ?? "manual") === "manual" &&
+        !["issueId", "taskId", "taskKey"].some((key) => {
+          const value = req.body.payload?.[key];
+          return typeof value === "string" && value.trim().length > 0;
+        })) {
+      throw badRequest(
+        "업무가 없는 실행은 Paperclip Runner 에서 할 수 없습니다. 업무를 배정하거나 업무 화면에서 실행하세요.",
+        { code: "paperclip_runner_wakeup_requires_task" },
+      );
+    }
+
     let wakePayload = req.body.payload ?? null;
     let retryConversationContext: Record<string, unknown> = {};
     let retryNativeReviewContext: NativeReviewAssignmentContext | null = null;
