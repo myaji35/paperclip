@@ -1,3 +1,4 @@
+import { paperclipAuthError } from "../../server/paperclip-auth.js";
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -766,7 +767,7 @@ export function mapFinalResultForTest(input: {
     timedOut: false,
     provider: "hermes_gateway",
     model: extractModel(payload),
-    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : {}),
+    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : paperclipAuthError(output)),
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(costUsd !== null ? { costUsd } : {}),

@@ -161,6 +161,15 @@ Hermes receives Paperclip runtime identity through environment variables:
 - `PAPERCLIP_API_KEY`
 - `PAPERCLIP_RUN_ID`
 
+For `hermes_local` with a same-host session gateway, append
+`PAPERCLIP_RUN_ENV_FILE` to the Hermes `terminal.client_env_passthrough` list.
+The adapter creates a private temporary directory per invocation and removes
+the 0600 shell file on exit. Follow the current turn's source instruction in
+a subshell before each request. Resumed sessions retain the old environment,
+so the turn supplies the new path. Never print or copy the file. A missing
+run JWT request on an undisposed local assignment can fail the run with
+`paperclip_auth_unavailable`. Check credential delivery before retrying.
+
 Prompts should reference those variables directly. Command output may redact
 secret values, so do not copy printed tokens into comments or config. Use
 `Authorization: Bearer $PAPERCLIP_API_KEY` on Paperclip API requests and

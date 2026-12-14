@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,10 @@ const SESSION_ID = "20261006_200000_abcdef";
 const INSTRUCTIONS = "Synthetic governance marker: request approval before governed actions.";
 
 interface Invocation {
+  file?: string;
+  mode?: number;
+  spawnOk: boolean;
+  shellOk: boolean;
   args: string[];
   systemPrompt: string | null;
   runId: string;
@@ -31,8 +36,22 @@ describe("Hermes managed instruction delivery (real capture process)", () => {
     await fs.writeFile(command, `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
+const file = process.env.PAPERCLIP_RUN_ENV_FILE;
+const names = ["PAPERCLIP_API_URL", "PAPERCLIP_API_KEY", "PAPERCLIP_RUN_ID", "PAPERCLIP_TASK_ID"];
+const line = args[args.indexOf("-q") + 1].split("\\n").find(line => line.startsWith("set +x;"));
+const shell = file && line && require("node:child_process").spawnSync("/bin/bash", [
+  "-c", line + '\\nwhile read -r name && read -r value; do [[ "\${!name}" == "$value" ]] || exit 2; done'
+], {
+  env: { PAPERCLIP_RUN_ENV_FILE: args.includes("--resume") ? "/stale" : file },
+  input: names.flatMap(name => [name, process.env[name]]).join("\\n") + "\\n",
+  stdio: ["pipe", "ignore", "ignore"],
+});
 fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify({
-  args,
+  args, file, mode: file && (fs.statSync(file).mode & 0o777),
+  spawnOk: names.every(name => Boolean(process.env[name])) &&
+    process.env.PAPERCLIP_RUN_ID === "run-fresh" && process.env.PAPERCLIP_TASK_ID === "task-synthetic" &&
+    require("node:crypto").createHash("sha256").update(process.env.PAPERCLIP_API_KEY).digest("hex") === process.env.EXPECTED_DIGEST,
+  shellOk: shell?.status === 0,
   systemPrompt: process.env.HERMES_EPHEMERAL_SYSTEM_PROMPT ?? null,
   runId: process.env.PAPERCLIP_RUN_ID,
 }) + "\\n");
@@ -206,5 +225,46 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     expect(resumed.systemPrompt).not.toContain(INSTRUCTIONS);
     expect(resumed.systemPrompt).toContain("Paperclip API guidance:");
     expect(query(resumed)).toContain("Fresh human direction.");
+  });
+
+  it.each([false, true])("delivers the current run to an isolated shell (recovery=%s)", async (recovery) => {
+    const token = "pc-run-jwt-CANARY";
+    const logs: string[] = [];
+    const ctx = context({ authToken: token, onLog: async (_, chunk) => { logs.push(chunk); } });
+    if (recovery) {
+      ctx.context.paperclipWake = { reason: "source_scoped_recovery_action", issue: { id: "task-synthetic", title: "Recovery" }, recovery: { kind: "missing_disposition" } };
+      ctx.runtime.sessionParams = { sessionId: SESSION_ID };
+    }
+    ctx.config.env = { CAPTURE_PATH: capturePath, EXPECTED_DIGEST: createHash("sha256").update(token).digest("hex") };
+    ctx.config.promptTemplate = "custom assignment";
+    const result = await execute(ctx);
+    const [call] = await invocations();
+    expect(JSON.stringify([call, logs, result]).includes(token)).toBe(false);
+    expect(call.spawnOk).toBe(true);
+    expect(call.mode).toBe(0o600);
+    expect(call.shellOk).toBe(true);
+    expect(query(call)).toContain('source "$PAPERCLIP_RUN_ENV_FILE"');
+    expect(query(call)).toContain("task-synthetic");
+    expect(query(call)).toContain("X-Paperclip-Run-Id");
+    expect(query(call).includes("custom assignment")).toBe(!recovery);
+    if (recovery) expect(query(call).includes(call.file!)).toBe(true);
+    await expect(fs.stat(call.file!)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("redacts echoed credentials and cleans up on failure", async () => {
+    const token = "pc-run-jwt-CANARY";
+    const logs: string[] = [];
+    const ctx = context({ authToken: token, onLog: async (_, chunk) => { logs.push(chunk); } });
+    const runtimeToken = "runtime-tools-CANARY";
+    ctx.runtimeTools = {
+      version: 1, guidance: "", mcpEndpoint: "", expiresAt: "", bearerToken: runtimeToken,
+      rest: { connectionsSearch: "", connectionRequest: "" }, tools: ["connections_search", "connection_request"],
+    };
+    ctx.config.env = { CAPTURE_PATH: capturePath, FIXTURE_PROVIDER_ERROR: "Error: " + token, FIXTURE_STDOUT: runtimeToken };
+    const result = await execute(ctx);
+    const [call] = await invocations();
+    const visible = JSON.stringify([call, logs, result.resultJson, result.errorMessage, result.summary]);
+    expect([token, runtimeToken].some(secret => visible.includes(secret))).toBe(false);
+    await expect(fs.stat(call.file!)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

@@ -1091,6 +1091,19 @@ describe("testEnvironment", () => {
 });
 
 describe("mapFinalResultForTest", () => {
+  it.each([
+    ["Empty bearer token; provide valid agent credentials and retry", "paperclip_auth_failed"],
+    ["GitHub returned 401", undefined],
+    ["422 agent_jwt_run_id_mismatch", "paperclip_auth_failed"],
+  ])("checks completed output for %s", (output, code) => {
+    const result = mapFinalResultForTest({
+      terminal: { runId: "run-1", status: "completed", payload: {}, output },
+      outputChunks: [], sessionKey: null, strategy: "issue",
+    });
+    expect(result.errorCode).toBe(code);
+    expect(Boolean(result.errorMessage)).toBe(Boolean(code));
+  });
+
   it("maps failed statuses into adapter errors", () => {
     const result = mapFinalResultForTest({
       terminal: {

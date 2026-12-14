@@ -226,3 +226,48 @@ describe("hermes-local adapter onSpawn forwarding", () => {
     }
   });
 });
+
+describe("Paperclip authentication in Hermes output", () => {
+  it.each([
+    ["Paperclip API 401 Empty bearer token", "paperclip_auth_failed"],
+    ["Empty bearer token; provide valid agent credentials and retry", "paperclip_auth_failed"],
+    ["Paperclip API HTTP 403 Forbidden", "paperclip_auth_failed"],
+    ["422 agent_jwt_run_id_mismatch", "paperclip_auth_failed"],
+    ["PAPERCLIP_API_KEY missing", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_API_KEY=missing", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_API_KEY: parameter null or not set", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_TASK_ID: unbound variable", "paperclip_auth_unavailable"],
+    ["실행 환경에 Paperclip 인증 정보가 없어 등록하지 못했습니다", "paperclip_auth_unavailable"],
+    ["GitHub API 401 Unauthorized", undefined],
+    ["Paperclip task completed. External API 401", undefined],
+    ["No assignments", undefined],
+  ])("classifies %s", async (stdout, expected) => {
+    const { ctx } = makeCtx();
+    vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+      exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: null, startedAt: null,
+    });
+    const result = await execute({ ...ctx, context: {} });
+    expect(result.errorCode).toBe(expected);
+    expect(Boolean(result.errorMessage)).toBe(Boolean(expected));
+  });
+
+  it("allows conversation turns without a token", async () => {
+    const { ctx } = makeCtx();
+    const result = await execute({ ...ctx, context: { ...ctx.context, conversationMode: true } });
+    expect(result.errorCode).toBeUndefined();
+    expect(result.errorMessage).toBeUndefined();
+  });
+
+  it("drops inherited credentials and reports unavailable auth for issue work", async () => {
+    vi.stubEnv("PAPERCLIP_API_KEY", "synthetic-parent");
+    try {
+      const { ctx } = makeCtx();
+      const result = await execute(ctx);
+      const env = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![3].env;
+      expect(Boolean(env.PAPERCLIP_API_KEY || env.PAPERCLIP_RUN_ENV_FILE)).toBe(false);
+      expect(result.errorCode).toBe("paperclip_auth_unavailable");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
