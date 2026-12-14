@@ -1022,6 +1022,25 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
+  it("allows disposition repair after the previous assignee failed authentication", async () => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId: coderId, invocationSource: "automation", status: "failed",
+      errorCode: "paperclip_auth_unavailable", finishedAt: new Date(),
+      contextSnapshot: { issueId: sourceIssueId, retryReason: "issue_disposition_repair" },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+
+    await db.update(issues).set({ assigneeAgentId: managerId }).where(eq(issues.id, sourceIssueId));
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      reason: "issue_disposition_repair",
+    }));
+  });
+
   it("stands down while the latest run was cancelled by a board operator", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.insert(heartbeatRuns).values({

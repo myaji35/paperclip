@@ -743,6 +743,7 @@ function terminalResultCode(status: string): { exitCode: number; signal: string 
 
 export function mapFinalResultForTest(input: {
   terminal: TerminalState;
+  hasTask?: boolean;
   outputChunks: string[];
   sessionKey: string | null;
   strategy: SessionKeyStrategy;
@@ -767,7 +768,7 @@ export function mapFinalResultForTest(input: {
     timedOut: false,
     provider: "hermes_gateway",
     model: extractModel(payload),
-    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : paperclipAuthError(output)),
+    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : paperclipAuthError(output, { hasTask: input.hasTask })),
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(costUsd !== null ? { costUsd } : {}),
@@ -1071,6 +1072,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   return mapFinalResultForTest({
     terminal: outcome,
+    hasTask: Boolean(issueIdFromContext(ctx)),
     outputChunks: state.outputChunks,
     sessionKey,
     strategy,

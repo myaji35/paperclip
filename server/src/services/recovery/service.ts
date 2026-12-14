@@ -3843,7 +3843,6 @@ export function recoveryService(
     latestRun: LatestIssueRun,
     options: { historicalAttemptCount?: number; legacyEpisode?: LegacyDispositionEpisode } = {},
   ): Promise<"queued" | "escalated" | "covered" | "skipped"> {
-    if (latestRun?.status === "failed" && isPaperclipAuthFailure(latestRun.errorCode)) return "skipped";
     const current = await db
       .select()
       .from(issues)
@@ -3854,6 +3853,8 @@ export function recoveryService(
       .then((rows) => rows[0] ?? null);
     if (!current || current.status === "done" || current.status === "cancelled")
       return "skipped";
+    if (latestRun?.status === "failed" && latestRun.agentId === current.assigneeAgentId &&
+        isPaperclipAuthFailure(latestRun.errorCode)) return "skipped";
 
     const episode = options.legacyEpisode ?? (
       parseObject(parseObject(latestRun?.contextSnapshot).legacyDispositionEpisode).id && latestRun

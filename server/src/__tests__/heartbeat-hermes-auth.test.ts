@@ -1,3 +1,4 @@
+import * as runJwtUsage from "../services/run-jwt-usage.js";
 import express from "express";
 import request from "supertest";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -63,13 +64,13 @@ describePostgres("Hermes run authentication", () => {
       vi.unstubAllEnvs();
     }
   });
-  async function seed(adapterType: string) {
+  async function seed(adapterType: string, withIssue = true) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Task context fixture", defaultResponsibleUserId: "context-user", issuePrefix: `T${companyId.slice(0, 6)}` });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "context-user",
       membershipRole: "member", status: "active" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Context reader", adapterType, status: "idle", runtimeConfig: { heartbeat: { wakeOnDemand: true } } });
-    await db.insert(issues).values({
+    if (withIssue) await db.insert(issues).values({
       id: issueId, companyId, title: "Task context fixture", description: "Assignment description canary",
       status: "in_progress", assigneeAgentId: agentId, responsibleUserId: "context-user", issueNumber: 1,
     });
@@ -117,6 +118,28 @@ describePostgres("Hermes run authentication", () => {
       }
     }, 30_000);
   }
+
+  it("does not start JWT observation for a taskless Hermes heartbeat", async () => {
+    const f = await seed("hermes_local", false);
+    const observe = vi.spyOn(runJwtUsage, "observeRunJwt");
+    behavior = "silent";
+    try {
+      const run = await heartbeat.wakeup(f.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: "manual",
+      });
+      expect(run).not.toBeNull();
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await heartbeat.drainActiveRunExecutions();
+      const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect(captured.has(run!.id)).toBe(true);
+      expect(captured.get(run!.id)?.context.issueId).toBeFalsy();
+      expect(observe).not.toHaveBeenCalledWith(run!.id);
+      expect(finished.status).toBe("succeeded");
+    } finally {
+      observe.mockRestore();
+      behavior = "authenticate";
+    }
+  }, 30_000);
 
   it.each(["silent", "no-secret", "reject", "disposed"])("settles %s issue work", async (mode) => {
     const f = await seed("hermes_local");

@@ -161,6 +161,8 @@ Hermes receives Paperclip runtime identity through environment variables:
 - `PAPERCLIP_API_KEY`
 - `PAPERCLIP_RUN_ID`
 
+The local adapter discards inherited and `config.env` values for `PAPERCLIP_TASK_ID`, `PAPERCLIP_WAKE_REASON`, and `PAPERCLIP_WAKE_COMMENT_ID` before applying the current wake context and top-level config fallbacks.
+
 For `hermes_local` with a same-host session gateway, append
 `PAPERCLIP_RUN_ENV_FILE` to the Hermes `terminal.client_env_passthrough` list.
 The adapter creates a private temporary directory per invocation and removes

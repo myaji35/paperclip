@@ -636,10 +636,11 @@ export async function execute(
     model,
   };
 
-  const authError = !result.timedOut && !result.signal && paperclipAuthError(
-    stdout + "\n" + stderr,
-    result.exitCode === 0 && Boolean(envTaskId) && !ctx.authToken && ctxContext.conversationMode !== true,
-  );
+  const authError = result.exitCode === 0 && !result.timedOut && !result.signal &&
+    paperclipAuthError(stdout + "\n" + stderr, {
+      hasTask: Boolean(envTaskId),
+      missingKey: Boolean(envTaskId) && !ctx.authToken && ctxContext.conversationMode !== true,
+    });
   if (authError) {
     Object.assign(executionResult, authError);
   } else if (parsed.errorMessage) {

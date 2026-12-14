@@ -1094,6 +1094,7 @@ describe("mapFinalResultForTest", () => {
   it.each([
     ["Empty bearer token; provide valid agent credentials and retry", "paperclip_auth_failed"],
     ["GitHub returned 401", undefined],
+    ["PAPERCLIP_TASK_ID missing", undefined],
     ["422 agent_jwt_run_id_mismatch", "paperclip_auth_failed"],
   ])("checks completed output for %s", (output, code) => {
     const result = mapFinalResultForTest({
@@ -1102,6 +1103,14 @@ describe("mapFinalResultForTest", () => {
     });
     expect(result.errorCode).toBe(code);
     expect(Boolean(result.errorMessage)).toBe(Boolean(code));
+  });
+
+  it("checks task diagnostics for a known assignment even with a run session key", () => {
+    const result = mapFinalResultForTest({
+      terminal: { runId: "run-1", status: "completed", payload: {}, output: "PAPERCLIP_TASK_ID missing" },
+      outputChunks: [], sessionKey: null, strategy: "run", hasTask: true,
+    });
+    expect(result.errorCode).toBe("paperclip_auth_unavailable");
   });
 
   it("maps failed statuses into adapter errors", () => {
