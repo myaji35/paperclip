@@ -12,6 +12,7 @@ import {
   readInstalledSkillTargets,
   readPaperclipRuntimeSkillEntries,
   resolveLegacyPaperclipDesiredSkillNames,
+  resolvePaperclipInstanceRootForAdapter,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   captureDirectorySnapshot,
@@ -218,23 +219,28 @@ export async function listHermesSkills(
   return buildHermesSkillSnapshot(ctx.config);
 }
 
-function isManagedVersion(source: string) {
-  const parts = source.split(path.sep);
-  return parts.some((part, i) =>
-    part === "__versions__" && parts[i - 2] === "skills" && i + 1 < parts.length,
-  );
+function managedVersionCompany(source: string, skillsRoots: string[]): string | null {
+  for (const root of skillsRoots) {
+    const relative = path.relative(root, path.resolve(source));
+    if (relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    const parts = relative.split(path.sep);
+    if (parts.length !== 4 || parts[1] !== "__versions__") continue;
+    if (parts.some((part) => !part || part === "." || part === "..")) continue;
+    return parts[0];
+  }
+  return null;
 }
 
 async function versionHash(source: string) {
   return directorySnapshotSha256(await captureDirectorySnapshot(source));
 }
 
-async function installHermesSkill(key: string, source: string, target: string) {
+async function installHermesSkill(key: string, source: string, target: string, skillsRoots: string[]) {
   // Create exclusively. The shared symlink repair helper would unlink a
   // dangling user link before we could establish ownership.
   try {
     await fs.symlink(source, target);
-    return;
+    return { source, action: "created", hash: null };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
@@ -245,19 +251,23 @@ async function installHermesSkill(key: string, source: string, target: string) {
   const link = await fs.readlink(target).catch(() => null);
   if (!link) throw occupied();
   const current = path.resolve(path.dirname(target), link);
-  if (current === source) return;
-  if (!isManagedVersion(current)) throw occupied();
+  if (current === source) return { source, action: "reused", hash: null };
+  const owner = managedVersionCompany(current, skillsRoots);
+  if (!owner) throw occupied();
 
   // Old immutable snapshots may have been evicted. Only the old side may
   // be missing; never publish a replacement whose source cannot be read.
   const [previous, next] = await Promise.all([
     versionHash(current).catch((error) => {
-      if (error.code === "ENOENT") return null;
+      if (error.code === "ENOENT" && error.path === current) return null;
       throw error;
     }),
     versionHash(source),
   ]);
-  if (previous === next) return;
+  if (previous === next) return { source: current, action: "reused", hash: previous };
+
+  // An evicted managed version has no live content to displace, even across companies.
+  if (previous !== null && owner !== managedVersionCompany(source, skillsRoots)) throw occupied();
 
   const temporary = path.join(path.dirname(target), `.paperclip-${randomUUID()}`);
   await fs.symlink(source, temporary);
@@ -266,14 +276,16 @@ async function installHermesSkill(key: string, source: string, target: string) {
     if (latest !== link) throw occupied();
     await fs.rename(temporary, target);
   } catch (error) {
-    await fs.unlink(temporary);
+    await fs.unlink(temporary).catch(() => {});
     throw error;
   }
+  return { source, action: "replaced", hash: next };
 }
 
 export async function reconcileHermesPaperclipSkills(
   config: Record<string, unknown>,
   requestedDesiredSkills?: string[],
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
 ): Promise<string[]> {
   const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredSkills = requestedDesiredSkills
@@ -287,16 +299,30 @@ export async function reconcileHermesPaperclipSkills(
   await fs.mkdir(skillsHome, { recursive: true });
   const availableByRuntimeName = new Map(availableEntries.map((entry) => [entry.runtimeName, entry]));
 
+  const instance = resolvePaperclipInstanceRootForAdapter();
+  const canonical = await fs.realpath(instance).catch(() => instance);
+  const skillsRoots = [path.join(instance, "skills"), path.join(canonical, "skills")];
+
   // Serialize installation and deselection across agents sharing this home.
   await withDirectoryMergeLock(skillsHome, async (directory) => {
     const installed = await readInstalledSkillTargets(directory);
+    for (const [name, entry] of installed) {
+      if (entry.kind === "symlink" && name.startsWith(".paperclip-")) {
+        await fs.unlink(path.join(directory, name));
+        installed.delete(name);
+      }
+    }
     for (const entry of availableEntries) {
       if (!desiredSet.has(entry.key) || isPaperclipSkillSourceMissing(entry)) continue;
       const name = entry.runtimeName;
       if (path.basename(name) !== name || name === "." || name === "..") {
         throw new Error(`Invalid Hermes skill name "${name}".`);
       }
-      await installHermesSkill(entry.key, path.resolve(entry.source), path.join(directory, name));
+      const result = await installHermesSkill(entry.key, path.resolve(entry.source), path.join(directory, name), skillsRoots);
+      if (onLog) {
+        const hash = result.hash ?? await versionHash(result.source);
+        await onLog("stdout", `[hermes] Skill ${entry.key} -> ${result.source} (sha256 ${hash}, ${result.action})\n`);
+      }
     }
 
     for (const [name, installedEntry] of installed) {
@@ -307,7 +333,7 @@ export async function reconcileHermesPaperclipSkills(
       const link = await fs.readlink(target).catch(() => null);
       if (link && path.resolve(directory, link) === available.source) await fs.unlink(target);
     }
-  });
+  }, process.env, "hermes_skill_reconcile");
 
   return desiredSkills;
 }
