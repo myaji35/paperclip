@@ -16,6 +16,7 @@ const providerEnvKeys = [
 ];
 
 const previousEnv = {
+  PATH: process.env.PATH,
   HOME: process.env.HOME,
   USERPROFILE: process.env.USERPROFILE,
   HOMEDRIVE: process.env.HOMEDRIVE,
@@ -109,6 +110,8 @@ async function withHermesHomeConfig(
   }
 
   try {
+    await writeFile(join(tempHome, "python3"), "#!/bin/sh\necho Python 3.11.0\n", { mode: 0o755 });
+    process.env.PATH = tempHome;
     await fn();
   } finally {
     await rm(tempHome, { recursive: true, force: true });

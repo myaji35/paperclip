@@ -2,6 +2,7 @@
  * Server-side adapter module exports.
  */
 
+export { cleanupRunEnvFiles } from "./paperclip-auth.js";
 export { execute } from "./execute.js";
 export { testEnvironment } from "./test.js";
 export { detectModel, parseModelFromConfig, resolveProvider, inferProviderFromModel } from "./detect-model.js";

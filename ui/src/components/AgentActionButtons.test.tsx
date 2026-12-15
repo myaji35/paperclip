@@ -134,6 +134,28 @@ describe("AgentActionButtons", () => {
     );
   }
 
+  it.each(["paperclip_runner", "codex_local"])("gates taskless run controls for %s", async adapterType => {
+    render(makeAgent({ adapterType }), { canRunWithProviderTrace: true });
+    await flushReact();
+    const runner = adapterType === "paperclip_runner";
+    const hint = "Paperclip Runner agents run from a task. Assign work or run it from the task page.";
+    const buttons = Array.from(container.querySelectorAll("button"));
+    for (const label of ["Run Heartbeat", "Run with provider trace"]) {
+      const button = buttons.find(button => button.textContent === label)!;
+      expect(button.disabled).toBe(runner);
+      if (runner) expect(button.title).toBe(hint);
+      await act(() => button.click());
+    }
+    if (runner) {
+      expect(container.textContent).toContain(hint);
+      expect(mockAgentsApi.invoke).not.toHaveBeenCalled();
+    } else {
+      expect(container.textContent).not.toContain(hint);
+    }
+    expect(buttons.find(button => button.textContent === "Assign Task")!.disabled).toBe(false);
+    expect(buttons.find(button => button.textContent === "Pause")!.disabled).toBe(false);
+  });
+
   it.each(["codex_local", "claude_local", "paperclip_runner"])("returns unfinished %s agents to their saved runner", async adapterType => {
     render(makeAgent({ adapterType, status: "paused", lifecycleState: "paused", pauseReason: "setup" }));
     await flushReact();

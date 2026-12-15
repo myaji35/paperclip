@@ -28,15 +28,11 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => {
 });
 
 // Mock fs and path resolution to avoid real file reads in execute()
-vi.mock("node:fs/promises", () => ({
+vi.mock("node:fs/promises", async (importOriginal) => ({
   readFile: vi.fn(async () => ""),
   writeFile: vi.fn(async () => undefined),
-  default: {
-    mkdtemp: vi.fn(async () => "/mock/run"),
-    writeFile: vi.fn(),
-    readdir: vi.fn(async () => []),
-    rm: vi.fn(),
-  },
+  // Exercise the real temporary run file and its file handle operations.
+  default: await importOriginal<typeof import("node:fs/promises")>(),
   mkdir: vi.fn(async () => undefined),
   rm: vi.fn(async () => undefined),
   access: vi.fn(async () => undefined),

@@ -52,16 +52,18 @@ import type {
 export function RunButton({
   onClick,
   disabled,
+  title,
   label = "Run now",
   size = "sm",
 }: {
   onClick: () => void;
   disabled?: boolean;
+  title?: string;
   label?: string;
   size?: "sm" | "default";
 }) {
   return (
-    <Button variant="outline" size={size} onClick={onClick} disabled={disabled}>
+    <Button variant="outline" size={size} onClick={onClick} disabled={disabled} title={title}>
       <Play className="h-3.5 w-3.5 sm:mr-1" />
       <span className="hidden sm:inline">{label}</span>
     </Button>
@@ -372,6 +374,11 @@ export function AgentActionButtons({
   const isPendingApproval = agent.status === "pending_approval";
   const disabled = actionsDisabled || agentAction.isPending || providerTraceAction.isPending;
   const assignAndRunDisabled = disabled || isPendingApproval || workActionsDisabled || agent.status === "terminated";
+  const requiresTask = agent.adapterType === "paperclip_runner";
+  const runDisabled = assignAndRunDisabled || requiresTask;
+  const runHint = requiresTask
+    ? "Paperclip Runner agents run from a task. Assign work or run it from the task page."
+    : undefined;
   const pauseResumeDisabled = disabled || isPendingApproval || (isPaused && workActionsDisabled)
     || Boolean(agent.lifecycleState && ["pausing", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState));
   const clearErrorDisabled = disabled;
@@ -408,7 +415,8 @@ export function AgentActionButtons({
           if (navigateToRunOnInvoke && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
           agentAction.mutate("invoke");
         }}
-        disabled={assignAndRunDisabled}
+        disabled={runDisabled}
+        title={runHint}
         label={runLabel}
         size={size}
       />}
@@ -420,12 +428,15 @@ export function AgentActionButtons({
             if (navigateToRunOnInvoke && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
             providerTraceAction.mutate();
           }}
-          disabled={assignAndRunDisabled}
-          title="Capture exact provider traffic for this run (expires after 24 hours)"
+          disabled={runDisabled}
+          title={runHint ?? "Capture exact provider traffic for this run (expires after 24 hours)"}
         >
           <Bug className="h-3.5 w-3.5 sm:mr-1" />
           <span className="hidden sm:inline">Run with provider trace</span>
         </Button>
+      )}
+      {runHint && (showRun || canRunWithProviderTrace) && (
+        <span className="text-xs text-muted-foreground">{runHint}</span>
       )}
       {isError ? (
         <ClearErrorButton

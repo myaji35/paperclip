@@ -12,15 +12,19 @@ function quote(value: string) {
 }
 
 const runDirPrefix = "paperclip-hermes-run-";
-let cleanupStarted = false;
 
-// A crash can bypass finally. Only unlink our expired file, never recursively
-// remove a directory discovered in the shared temp root.
-async function clearExpiredRunFiles(root: string) {
-  if (cleanupStarted || !process.getuid) return;
-  cleanupStarted = true;
+// A shared temp root can contain files from several control planes. Only a
+// verified local token can authorize early removal. Never source the file.
+export async function cleanupRunEnvFiles(
+  identify: (token: string) => string | undefined,
+  findActive: (ids: string[]) => Promise<Set<string>>,
+) {
+  if (!process.getuid) return 0;
+  let failureCount = 0;
+  const root = os.tmpdir();
   const uid = process.getuid();
   const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+  const candidates: { file: string; id?: string; ino: number }[] = [];
   const entries = await fs.readdir(root, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(runDirPrefix) ||
@@ -28,16 +32,44 @@ async function clearExpiredRunFiles(root: string) {
     const dir = path.join(root, entry.name);
     try {
       const stat = await fs.lstat(dir);
-      if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) || stat.mtimeMs >= cutoff) continue;
+      if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) continue;
       const file = path.join(dir, "run.env");
       const info = await fs.lstat(file);
-      if (!info.isFile() || info.uid !== uid || info.mtimeMs >= cutoff) continue;
-      await fs.unlink(file);
-      await fs.rmdir(dir);
-    } catch {
-      // Another process may already have cleaned up, or the directory contains other files.
+      if (!info.isFile() || info.uid !== uid) continue;
+      const expired = stat.mtimeMs < cutoff && info.mtimeMs < cutoff;
+      let id: string | undefined;
+      if (info.size <= 64 * 1024) {
+        const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try {
+          const contents = await handle.readFile("utf8");
+          const token = /^export PAPERCLIP_API_KEY='([\w.-]+)'$/m.exec(contents)?.[1];
+          const runId = /^export PAPERCLIP_RUN_ID='([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})'$/m.exec(contents)?.[1];
+          // An expired JWT cannot prove ownership, but an active row still
+          // protects an old file from the age-based sweep.
+          if (runId && (expired || (token && identify(token) === runId))) id = runId;
+        } finally {
+          await handle.close();
+        }
+      }
+      if (id || expired) candidates.push({ file, id, ino: info.ino });
+    } catch (error) {
+      // Another sweep or the run's own cleanup can remove a file first.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failureCount++;
     }
   }
+  const ids = [...new Set(candidates.flatMap(({ id }) => id ? [id] : []))];
+  const active = ids.length ? await findActive(ids) : new Set<string>();
+  for (const { file, id, ino } of candidates) {
+    if (id && active.has(id)) continue;
+    try {
+      if ((await fs.lstat(file)).ino !== ino) continue;
+      await fs.unlink(file);
+      await fs.rmdir(path.dirname(file));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failureCount++;
+    }
+  }
+  return failureCount;
 }
 
 // Keep credentials outside the checkout, workspace snapshots and file sync.
@@ -49,12 +81,19 @@ export async function withRunEnv<T>(
   delete env.PAPERCLIP_RUN_ENV_FILE;
   if (!env.PAPERCLIP_API_KEY) return spawn("");
   const root = os.tmpdir();
-  await clearExpiredRunFiles(root).catch(() => {}); // Cleanup must not block a new run.
   const dir = await fs.mkdtemp(path.join(root, runDirPrefix));
   try {
+    await fs.chmod(dir, 0o700);
     const file = path.join(dir, "run.env");
     const lines = runVariables.map(name => env[name] ? "export " + name + "=" + quote(env[name]) : "unset " + name);
-    await fs.writeFile(file, lines.join("\n") + "\n", { mode: 0o600, flag: "wx" });
+    const handle = await fs.open(file, "wx", 0o600);
+    try {
+      // A restrictive umask can remove owner bits. Restore them before writing.
+      await handle.chmod(0o600);
+      await handle.writeFile(lines.join("\n") + "\n");
+    } finally {
+      await handle.close();
+    }
     env.PAPERCLIP_RUN_ENV_FILE = file;
     const assignment = "PAPERCLIP_RUN_ENV_FILE=" + quote(file) + "; ";
     return await spawn([
@@ -63,7 +102,7 @@ export async function withRunEnv<T>(
       "Never print the file or key. In that subshell use Authorization: Bearer $PAPERCLIP_API_KEY for every request and X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID for writes.",
     ].join("\n"));
   } finally {
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
