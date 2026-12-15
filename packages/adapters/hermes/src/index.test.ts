@@ -65,6 +65,13 @@ test("Hermes adapter exposes bundled Paperclip task bridge skill", async () => {
   expect(snapshot?.entries.some((entry) => entry.runtimeName === "paperclip-task-bridge")).toBe(true);
 });
 
+async function scopedPaperclipSource(home: string) {
+  const root = path.join(home, ".hermes", ".paperclip");
+  const views = await fs.readdir(root);
+  expect(views).toHaveLength(1);
+  return fs.readlink(path.join(root, views[0], "skills", "paperclip"));
+}
+
 test("Hermes keeps the operational Paperclip skill linked after an empty replacement", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-core-skill-"));
   try {
@@ -88,13 +95,13 @@ test("Hermes keeps the operational Paperclip skill linked after an empty replace
     }, []);
 
     expect(snapshot?.desiredSkills).toContain("paperclipai/paperclip/paperclip");
-    expect((await fs.lstat(path.join(home, ".hermes", "skills", "paperclip"))).isSymbolicLink()).toBe(true);
+    expect(await scopedPaperclipSource(home)).toBe(source);
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }
 });
 
-test("Hermes rejects a conflicting operational skill target", async () => {
+test("Hermes preserves a conflicting global skill directory", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-core-conflict-"));
   try {
     const source = path.join(home, "runtime-skills", "paperclip");
@@ -105,7 +112,7 @@ test("Hermes rejects a conflicting operational skill target", async () => {
     await fs.writeFile(path.join(target, "SKILL.md"), "# Conflicting skill\n", "utf8");
     const adapter = createServerAdapter();
 
-    await expect(adapter.syncSkills?.({
+    await adapter.syncSkills?.({
       adapterType: "hermes_local",
       agentId: "11111111-1111-4111-8111-111111111111",
       companyId: "22222222-2222-4222-8222-222222222222",
@@ -117,13 +124,15 @@ test("Hermes rejects a conflicting operational skill target", async () => {
           source,
         }],
       },
-    }, [])).rejects.toThrow("occupied by another installation");
+    }, []);
+    expect(await scopedPaperclipSource(home)).toBe(source);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("# Conflicting skill\n");
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }
 });
 
-test("Hermes rejects a live symlink owned by another operational skill", async () => {
+test("Hermes preserves a live global symlink owned by another operational skill", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-core-link-conflict-"));
   try {
     const source = path.join(home, "runtime-skills", "paperclip");
@@ -137,7 +146,7 @@ test("Hermes rejects a live symlink owned by another operational skill", async (
     await fs.symlink(conflictingSource, target);
     const adapter = createServerAdapter();
 
-    await expect(adapter.syncSkills?.({
+    await adapter.syncSkills?.({
       adapterType: "hermes_local",
       agentId: "11111111-1111-4111-8111-111111111111",
       companyId: "22222222-2222-4222-8222-222222222222",
@@ -149,7 +158,9 @@ test("Hermes rejects a live symlink owned by another operational skill", async (
           source,
         }],
       },
-    }, [])).rejects.toThrow("occupied by another installation");
+    }, []);
+    expect(await scopedPaperclipSource(home)).toBe(source);
+    expect(await fs.readlink(target)).toBe(conflictingSource);
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }

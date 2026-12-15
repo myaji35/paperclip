@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,9 +8,7 @@ import type {
   AdapterSkillSnapshot,
 } from "@paperclipai/adapter-utils";
 import {
-  ensurePaperclipSkillSymlink,
   isPaperclipSkillSourceMissing,
-  readInstalledSkillTargets,
   readPaperclipRuntimeSkillEntries,
   resolveLegacyPaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -31,7 +30,7 @@ function resolveHermesHome(config: Record<string, unknown>): string {
       ? (config.env as Record<string, unknown>)
       : {};
   const configuredHome = asString(env.HOME);
-  const hermesHome = asString(env.HERMES_HOME);
+  const hermesHome = asString(env.HERMES_HOME) ?? (configuredHome ? null : asString(process.env.HERMES_HOME));
   return hermesHome ? path.resolve(hermesHome) : path.join(configuredHome ? path.resolve(configuredHome) : os.homedir(), ".hermes");
 }
 
@@ -213,10 +212,24 @@ export async function listHermesSkills(
   return buildHermesSkillSnapshot(ctx.config);
 }
 
+// Concurrent runs may populate the same view. Never repair or remove an
+// occupied path, even when the existing link is dangling.
+async function linkOnce(source: string, target: string) {
+  try {
+    await fs.symlink(source, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const existing = await fs.readlink(target).catch(() => null);
+    if (existing !== source) throw error;
+  }
+}
+
 export async function reconcileHermesPaperclipSkills(
   config: Record<string, unknown>,
+  companyId: string,
+  agentId: string,
   requestedDesiredSkills?: string[],
-): Promise<string[]> {
+) {
   const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredSkills = requestedDesiredSkills
     ? Array.from(new Set([
@@ -225,41 +238,57 @@ export async function reconcileHermesPaperclipSkills(
       ]))
     : resolveLegacyPaperclipDesiredSkillNames(config, availableEntries);
   const desiredSet = new Set(desiredSkills);
-  const skillsHome = path.join(resolveHermesHome(config), "skills");
-  await fs.mkdir(skillsHome, { recursive: true });
-  const installed = await readInstalledSkillTargets(skillsHome);
-  const availableByRuntimeName = new Map(availableEntries.map((entry) => [entry.runtimeName, entry]));
-
+  const base = resolveHermesHome(config);
+  const sources = new Map<string, string>();
   for (const entry of availableEntries) {
     if (!desiredSet.has(entry.key) || isPaperclipSkillSourceMissing(entry)) continue;
-    const target = path.join(skillsHome, entry.runtimeName);
-    await ensurePaperclipSkillSymlink(entry.source, target);
-    const linkedSource = await fs.readlink(target).catch(() => null);
-    const resolvedSource = linkedSource
-      ? path.resolve(path.dirname(target), linkedSource)
-      : null;
-    if (resolvedSource !== path.resolve(entry.source)) {
-      throw new Error(
-        `Cannot reconcile Hermes skill "${entry.key}" because ${target} is occupied by another installation.`,
-      );
+    const name = entry.runtimeName;
+    if (name !== path.basename(name) || name === "." || name === ".." || sources.has(name)) {
+      throw new Error(`Invalid or duplicate Hermes skill name "${name}".`);
     }
+    sources.set(name, path.resolve(entry.source));
   }
 
-  for (const [name, installedEntry] of installed.entries()) {
-    const available = availableByRuntimeName.get(name);
-    if (!available || desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
-    await fs.unlink(path.join(skillsHome, name)).catch(() => {});
+  // Hermes discovers skills under HERMES_HOME/skills. Keep native skills,
+  // excluding old global Paperclip version links from other assignments.
+  const nativeRoot = path.join(base, "skills");
+  const native = await fs.readdir(nativeRoot, { withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  for (const item of native) {
+    if (sources.has(item.name) || item.name.startsWith(".")) continue;
+    const source = path.join(nativeRoot, item.name);
+    if (item.isSymbolicLink()) {
+      const destination = path.resolve(nativeRoot, await fs.readlink(source));
+      const parts = destination.split(path.sep);
+      if (parts.some((part, i) => part === "__versions__" && parts[i - 2] === "skills")) continue;
+    } else if (!item.isDirectory()) continue;
+    sources.set(item.name, source);
   }
 
-  return desiredSkills;
+  // A revision or selection change must not retarget a running process.
+  const key = createHash("sha256")
+    .update(JSON.stringify([companyId, agentId, [...sources].sort()]))
+    .digest("hex");
+  const home = path.join(base, ".paperclip", key);
+  const skillsHome = path.join(home, "skills");
+  await fs.mkdir(skillsHome, { recursive: true, mode: 0o700 });
+  const files = new Set(await fs.readdir(base));
+  for (const name of ["config.yaml", ".env", "auth.json", "SOUL.md", "state.db", "sessions", "memories"]) {
+    if (files.has(name)) await linkOnce(path.join(base, name), path.join(home, name));
+  }
+  for (const [name, source] of sources) {
+    await linkOnce(source, path.join(skillsHome, name));
+  }
+  return { home, desiredSkills };
 }
 
 export async function syncHermesSkills(
   ctx: AdapterSkillContext,
   desiredSkills: string[],
 ): Promise<AdapterSkillSnapshot> {
-  await reconcileHermesPaperclipSkills(ctx.config, desiredSkills);
+  await reconcileHermesPaperclipSkills(ctx.config, ctx.companyId, ctx.agentId, desiredSkills);
   return buildHermesSkillSnapshot(ctx.config);
 }
 
