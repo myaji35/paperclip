@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { withRunEnv } from "./paperclip-auth.js";
+import { paperclipAuthError, withRunEnv } from "./paperclip-auth.js";
 
 it.skipIf(!process.getuid)("removes only expired private run files on first use", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-cleanup-test-"));
@@ -21,7 +21,7 @@ it.skipIf(!process.getuid)("removes only expired private run files on first use"
       }
     }
     await fs.symlink(other, path.join(root, "paperclip-hermes-run-ABC123"));
-    await withRunEnv({ PAPERCLIP_API_KEY: "fixture" }, false, async () => {});
+    await withRunEnv({ PAPERCLIP_API_KEY: "fixture" }, async () => {});
     expect(await fs.readdir(root)).not.toContain(path.basename(stale));
     await fs.access(path.join(fresh, "run.env"));
     await fs.access(path.join(other, "run.env"));
@@ -29,4 +29,38 @@ it.skipIf(!process.getuid)("removes only expired private run files on first use"
     vi.unstubAllEnvs();
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+it.each([
+  "Paperclip 인증 정보가 없으면 저장이 실패하니 먼저 확인했습니다. 댓글 등록 완료.",
+  "Paperclip 인증 정보가 없는지 확인했습니다.",
+  "Paperclip 인증 정보가 없을 때 사용할 안내문입니다.",
+  "Paperclip 인증 정보가 없다면 확인하세요.",
+  "Paperclip 인증 정보가 누락되었는지 확인했습니다.",
+  "PAPERCLIP_API_KEY not set? No, it is set.",
+  "PAPERCLIP_API_KEY missing?",
+  "PAPERCLIP_API_URL missing from docs table",
+  "The guide mentions PAPERCLIP_API_KEY missing.",
+  "unset PAPERCLIP_API_KEY",
+])("ignores conditional or quoted local diagnostics: %s", (output) => {
+  expect(paperclipAuthError(output, { hasTask: true })).toBeUndefined();
+});
+
+it.each([
+  "Paperclip 인증 정보가 없습니다",
+  "Paperclip 인증 정보가 없음.",
+  "Paperclip 인증 정보가 없어서 저장하지 못했습니다.",
+  "Paperclip 인증 정보가 없었습니다.",
+  "Paperclip 인증 정보가 누락되었습니다.",
+  "Paperclip 인증 정보가 누락됨",
+  "Paperclip 인증 정보가 누락돼 저장이 실패했습니다.",
+  "  PAPERCLIP_API_KEY missing.",
+  "PAPERCLIP_API_KEY=unset",
+  "PAPERCLIP_API_KEY is unset",
+  "bash: PAPERCLIP_API_KEY: unbound variable",
+  "sh: line 12: PAPERCLIP_API_KEY: parameter null or not set",
+  "zsh:1: PAPERCLIP_API_KEY: unbound variable",
+  "Checking environment\n  PAPERCLIP_RUN_ENV_FILE missing",
+])("recognizes a local credential diagnostic: %s", (output) => {
+  expect(paperclipAuthError(output, { hasTask: true })?.errorCode).toBe("paperclip_auth_unavailable");
 });

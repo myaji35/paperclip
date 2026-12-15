@@ -17,7 +17,7 @@ const describePostgres = support.supported ? describe : describe.skip;
 if (!support.supported) console.warn(`Skipping Hermes authentication tests: ${support.reason}`);
 
 describePostgres("Hermes run authentication", () => {
-  const adapterTypes = ["hermes_local", "without_run_jwt"];
+  const adapterTypes = ["hermes_local", "hermes_gateway"];
   const captured = new Map<string, AdapterExecutionContext>();
   let behavior = "authenticate";
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -141,8 +141,14 @@ describePostgres("Hermes run authentication", () => {
     }
   }, 30_000);
 
-  it.each(["silent", "no-secret", "reject", "disposed"])("settles %s issue work", async (mode) => {
-    const f = await seed("hermes_local");
+  it.each([
+    ["silent", "hermes_local"],
+    ["no-secret", "hermes_local"],
+    ["reject", "hermes_local"],
+    ["reject", "hermes_gateway"],
+    ["disposed", "hermes_local"],
+  ])("settles %s issue work for %s", async (mode, adapterType) => {
+    const f = await seed(adapterType);
     behavior = mode;
     const warn = vi.spyOn(logger, "warn");
     if (mode === "no-secret") vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "");
@@ -170,10 +176,23 @@ describePostgres("Hermes run authentication", () => {
       const events = await db.select().from(activityLog).where(eq(activityLog.runId, run!.id));
       expect(events.some(row => row.action === "heartbeat.paperclip_auth_failed" &&
         row.entityId === f.issueId && row.details?.errorCode === code)).toBe(true);
+      const readActions = () => db.select({
+        id: issueRecoveryActions.id, cause: issueRecoveryActions.cause, owner: issueRecoveryActions.ownerType,
+        attempts: issueRecoveryActions.attemptCount, kind: issueRecoveryActions.kind,
+      }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+      const before = await readActions();
+      // Remote execution retains its board reconciliation hold independently of disposition retries.
+      if (adapterType === "hermes_gateway") {
+        expect(before).toEqual([expect.objectContaining({
+          cause: "legacy_execution_requires_reconciliation", kind: "active_run_watchdog", owner: "board",
+        })]);
+      } else {
+        expect(before).toEqual([]);
+      }
       const enqueueWakeup = vi.fn(async (_agentId: string) => null);
       await recoveryService(db, { enqueueWakeup }).reconcileStrandedAssignedIssues();
       expect(enqueueWakeup.mock.calls.some(([id]) => id === f.agentId)).toBe(false);
-      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+      expect(await readActions()).toEqual(before);
     } finally {
       warn.mockRestore();
       vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "test-secret");

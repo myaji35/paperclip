@@ -95,6 +95,35 @@ describe("execute", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["env check: PAPERCLIP_RUN_ID missing, PAPERCLIP_API_KEY missing. Using stored agent key instead. Comment posted.", undefined],
+    ["PAPERCLIP_TASK_ID missing", undefined],
+    ["PAPERCLIP_API_KEY missing", undefined],
+    ["Paperclip 인증 정보가 없습니다", undefined],
+    ["Paperclip API 401 Unauthorized", "paperclip_auth_failed"],
+    ["Agent token did not verify; obtain fresh credentials and retry", "paperclip_auth_failed"],
+    ["Expired agent token; obtain fresh credentials and retry", "paperclip_auth_failed"],
+    ["Agent setup is incomplete and cannot authenticate", "paperclip_auth_failed"],
+    ["Agent is terminated and cannot authenticate", "paperclip_auth_failed"],
+    ["Agent is pending approval and cannot authenticate", "paperclip_auth_failed"],
+    ["External service cannot authenticate", undefined],
+  ])("checks only server responses during gateway execution: %s", async (output, expected) => {
+    const payload = { run_id: "run-hermes-1", status: "completed", output };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/events")) {
+        return new Response(sseStream(`event: run.completed\ndata: ${JSON.stringify(payload)}\n\n`), {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return Response.json(payload);
+    });
+    const result = await execute(makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "fixture-key", timeoutSec: 5 }));
+    expect(result.exitCode).toBe(0);
+    expect(result.summary).toBe(output);
+    expect(result.errorCode).toBe(expected);
+    expect(Boolean(result.errorMessage)).toBe(Boolean(expected));
+  });
+
   it("reports dispatch before starting the remote run create request", async () => {
     const ctx = makeCtx({
       apiBaseUrl: "http://127.0.0.1:8642",
@@ -1103,14 +1132,6 @@ describe("mapFinalResultForTest", () => {
     });
     expect(result.errorCode).toBe(code);
     expect(Boolean(result.errorMessage)).toBe(Boolean(code));
-  });
-
-  it("checks task diagnostics for a known assignment even with a run session key", () => {
-    const result = mapFinalResultForTest({
-      terminal: { runId: "run-1", status: "completed", payload: {}, output: "PAPERCLIP_TASK_ID missing" },
-      outputChunks: [], sessionKey: null, strategy: "run", hasTask: true,
-    });
-    expect(result.errorCode).toBe("paperclip_auth_unavailable");
   });
 
   it("maps failed statuses into adapter errors", () => {

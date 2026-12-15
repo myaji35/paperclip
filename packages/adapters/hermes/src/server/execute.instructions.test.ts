@@ -42,7 +42,7 @@ const line = args[args.indexOf("-q") + 1].split("\\n").find(line => line.startsW
 const shell = file && line && require("node:child_process").spawnSync("/bin/bash", [
   "-c", line + '\\nwhile read -r name && read -r value; do [[ "\${!name}" == "$value" ]] || exit 2; done'
 ], {
-  env: { PAPERCLIP_RUN_ENV_FILE: args.includes("--resume") ? "/stale" : file },
+  env: process.env.OMIT_PATH ? {} : { PAPERCLIP_RUN_ENV_FILE: args.includes("--resume") ? "/stale" : file },
   input: names.flatMap(name => [name, process.env[name]]).join("\\n") + "\\n",
   stdio: ["pipe", "ignore", "ignore"],
 });
@@ -249,6 +249,18 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     expect(query(call).includes("custom assignment")).toBe(!recovery);
     if (recovery) expect(query(call).includes(call.file!)).toBe(true);
     await expect(fs.stat(call.file!)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("assigns the current run.env path on a fresh session without client env passthrough", async () => {
+    const token = "pc-run-jwt-CANARY";
+    const ctx = context({ authToken: token });
+    ctx.config.env = { CAPTURE_PATH: capturePath, OMIT_PATH: "1" };
+    await execute(ctx);
+    const [call] = await invocations();
+    expect(JSON.stringify(call).includes(token)).toBe(false);
+    expect(call.args).not.toContain("--resume");
+    expect(query(call).includes(`PAPERCLIP_RUN_ENV_FILE='${call.file}';`)).toBe(true);
+    expect(call.shellOk).toBe(true);
   });
 
   it("redacts echoed credentials and cleans up on failure", async () => {

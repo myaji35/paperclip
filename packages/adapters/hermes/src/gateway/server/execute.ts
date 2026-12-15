@@ -1,4 +1,4 @@
-import { paperclipAuthError } from "../../server/paperclip-auth.js";
+import { paperclipServerAuthError } from "../../server/paperclip-auth.js";
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -743,7 +743,6 @@ function terminalResultCode(status: string): { exitCode: number; signal: string 
 
 export function mapFinalResultForTest(input: {
   terminal: TerminalState;
-  hasTask?: boolean;
   outputChunks: string[];
   sessionKey: string | null;
   strategy: SessionKeyStrategy;
@@ -768,7 +767,8 @@ export function mapFinalResultForTest(input: {
     timedOut: false,
     provider: "hermes_gateway",
     model: extractModel(payload),
-    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : paperclipAuthError(output, { hasTask: input.hasTask })),
+    // Gateway uses stored credentials. Revisit self-reports in the G1–G3 PR.
+    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : paperclipServerAuthError(output)),
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(costUsd !== null ? { costUsd } : {}),
@@ -1072,7 +1072,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   return mapFinalResultForTest({
     terminal: outcome,
-    hasTask: Boolean(issueIdFromContext(ctx)),
     outputChunks: state.outputChunks,
     sessionKey,
     strategy,

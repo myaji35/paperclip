@@ -602,7 +602,7 @@ export async function execute(
     pending[stream] = text.slice(text.length - held);
     if (text.length > held) await wrappedOnLog(stream, text.slice(0, text.length - held));
   };
-  const result = await withRunEnv(env, Boolean(sessionId), async (guidance) => {
+  const result = await withRunEnv(env, async (guidance) => {
     args[2] = redact(joinPromptSections([prompt, guidance]));
     return runChildProcess(ctx.runId, hermesCmd, args, {
       cwd, env, timeoutSec, graceSec,

@@ -163,12 +163,12 @@ Hermes receives Paperclip runtime identity through environment variables:
 
 The local adapter discards inherited and `config.env` values for `PAPERCLIP_TASK_ID`, `PAPERCLIP_WAKE_REASON`, and `PAPERCLIP_WAKE_COMMENT_ID` before applying the current wake context and top-level config fallbacks.
 
-For `hermes_local` with a same-host session gateway, append
-`PAPERCLIP_RUN_ENV_FILE` to the Hermes `terminal.client_env_passthrough` list.
-The adapter creates a private temporary directory per invocation and removes
-the 0600 shell file on exit. Follow the current turn's source instruction in
-a subshell before each request. Resumed sessions retain the old environment,
-so the turn supplies the new path. Never print or copy the file. A missing
+For `hermes_local` with a same-host session gateway, the adapter creates a
+private temporary directory per authenticated invocation and removes the
+0600 shell file on exit. Each fresh or resumed turn assigns the current
+`PAPERCLIP_RUN_ENV_FILE` path before sourcing it, even if Hermes
+`terminal.client_env_passthrough` omits the variable. Follow the current turn's
+instructions in a subshell before each request. Never print or copy the file. A missing
 run JWT request on an undisposed local assignment can fail the run with
 `paperclip_auth_unavailable`. Check credential delivery before retrying.
 
