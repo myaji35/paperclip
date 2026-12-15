@@ -377,6 +377,13 @@ The adapter scans two skill sources and merges them:
 The `listSkills` / `syncSkills` APIs expose a unified snapshot so the
 Paperclip UI can display both managed and native skills in one view.
 
+Agents sharing a Hermes home also share each runtime skill name. When a link
+points to a Paperclip version under `skills/<company>/__versions__/`, the
+adapter keeps it for identical directory snapshots and atomically replaces
+it for different snapshots. A later lookup by any agent sees the last
+installed version. Other conflicting files, directories and links are
+preserved and reported as occupied.
+
 ## Development
 
 ```bash
