@@ -146,6 +146,8 @@ describePostgres("Hermes run authentication", () => {
   it.each([
     ["rejected", "failed"],
     ["rejected with empty message", "failed"],
+    ["rejected with empty message after comment", "failed"],
+    ["unavailable with empty message", "failed"],
     ["open assignment", "failed"],
     ["comment", "succeeded"],
     ["done", "succeeded"],
@@ -163,9 +165,9 @@ describePostgres("Hermes run authentication", () => {
     if (scenario === "skill_test") {
       await db.update(issues).set({ workMode: "skill_test" }).where(eq(issues.id, f.issueId));
     }
-    const emptyMessage = scenario === "rejected with empty message";
-    const errorCode = scenario === "rejected" || emptyMessage ? "paperclip_auth_failed" : "paperclip_auth_unavailable";
-    behavior = scenario === "no JWT" || emptyMessage ? "silent" : "authenticate";
+    const emptyMessage = scenario.includes("empty message");
+    const errorCode = scenario.startsWith("rejected") ? "paperclip_auth_failed" : "paperclip_auth_unavailable";
+    behavior = scenario === "no JWT" || scenario === "rejected with empty message" ? "silent" : "authenticate";
     report = async ({ runId }) => {
       if (scenario === "done") {
         await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
@@ -175,7 +177,7 @@ describePostgres("Hermes run authentication", () => {
           id: assigneeAgentId, companyId: f.companyId, name: "New assignee", adapterType: "hermes_local", status: "idle",
         });
         await db.update(issues).set({ assigneeAgentId }).where(eq(issues.id, f.issueId));
-      } else if (scenario !== "open assignment" && !emptyMessage) {
+      } else if (scenario !== "open assignment" && !scenario.endsWith("empty message")) {
         await db.insert(issueComments).values({
           companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, createdByRunId: runId, body: "Progress",
         });
@@ -187,7 +189,7 @@ describePostgres("Hermes run authentication", () => {
           : scenario === "rejected"
             ? "Paperclip rejected the run credentials."
             : "Paperclip credentials are unavailable to Hermes tools.",
-        exitCode: scenario === "nonzero exit" || emptyMessage ? 1 : 0,
+        exitCode: scenario === "nonzero exit" ? 1 : 0,
         signal: scenario === "signal" ? "SIGTERM" : null,
         timedOut: scenario === "timeout",
         resultJson: { status: scenario === "cancelled" ? "cancelled" : "completed" },

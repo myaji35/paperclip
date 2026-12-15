@@ -39,7 +39,7 @@ import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { observeRunJwt } from "../run-jwt-usage.js";
+import { isPaperclipAuthFailure, observeRunJwt } from "../run-jwt-usage.js";
 import { issues, issueComments, heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
@@ -924,6 +924,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             errorMessage: "No Paperclip run JWT request or issue disposition observed. Check Hermes credential delivery.",
           };
         }
+      }
+      if (jwtObservation && isPaperclipAuthFailure(adapterResult.errorCode) && !adapterResult.errorMessage) {
+        adapterResult = {
+          ...adapterResult,
+          errorMessage: adapterResult.errorCode === "paperclip_auth_failed"
+            ? "Paperclip rejected the run credentials."
+            : "Paperclip credentials are unavailable to Hermes tools.",
+        };
       }
     }
     adapterResult = identityRedactor.redact(adapterResult);
