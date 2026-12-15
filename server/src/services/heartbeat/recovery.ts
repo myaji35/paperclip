@@ -266,8 +266,9 @@ export const HEARTBEAT_RUN_TERMINAL_STATUSES = [
 ] as const;
 
 export async function cleanupHermesRunFiles(db: Db) {
+  let failureCount: number;
   try {
-    await cleanupRunEnvFiles(token => {
+    failureCount = await cleanupRunEnvFiles(token => {
       const claims = verifyLocalAgentJwt(token);
       return claims?.adapter_type === "hermes_local" ? claims.run_id : undefined;
     }, async ids => {
@@ -277,8 +278,10 @@ export async function cleanupHermesRunFiles(db: Db) {
         .map(row => row.id));
     });
   } catch {
-    // A failed lookup is not evidence that a run is missing. Retry on the next run.
+    // A failed scan or lookup is one failed sweep. Never log the exception.
+    failureCount = 1;
   }
+  if (failureCount > 0) logger.warn({ failureCount }, "Hermes run file cleanup failed");
 }
 
 const SESSIONED_LOCAL_ADAPTERS = new Set([

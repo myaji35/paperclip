@@ -1772,7 +1772,6 @@ export function heartbeatService(
       run = claimed;
     }
 
-    await cleanupHermesRunFiles(db);
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
 
     if (
@@ -1941,6 +1940,8 @@ export function heartbeatService(
       if (selectedAdapter && selectedAdapter !== agent.adapterType) {
         throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
       }
+
+      if (agent.adapterType === "hermes_local") await cleanupHermesRunFiles(db);
 
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
       const resumingAdmittedConversationTurn = !!runOptions.nativeLeaseOwner

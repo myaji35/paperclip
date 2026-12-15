@@ -13,6 +13,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, vi, describe, expect, it } from "vitest";
 import { activityLog, issueRecoveryActions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
+import * as heartbeatRecovery from "../services/heartbeat/recovery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -123,6 +124,34 @@ describePostgres("Hermes run authentication", () => {
     }, 30_000);
   }
 
+  it("skips local file cleanup for a Hermes gateway run", async () => {
+    const f = await seed("hermes_gateway", false);
+    const cleanup = vi.spyOn(heartbeatRecovery, "cleanupHermesRunFiles");
+    try {
+      const run = await heartbeat.wakeup(f.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: "manual",
+      });
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await heartbeat.drainActiveRunExecutions();
+      expect(captured.has(run!.id)).toBe(true);
+      expect(cleanup).not.toHaveBeenCalled();
+    } finally {
+      cleanup.mockRestore();
+    }
+  });
+
+  it.skipIf(!process.getuid)("reports a failed sweep without the exception or path", async () => {
+    const warn = vi.spyOn(logger, "warn");
+    const read = vi.spyOn(fs, "readdir").mockRejectedValueOnce(new Error("CANARY"));
+    try {
+      await heartbeatRecovery.cleanupHermesRunFiles(db);
+      expect(warn.mock.calls).toEqual([[{ failureCount: 1 }, "Hermes run file cleanup failed"]]);
+    } finally {
+      read.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it.skipIf(!process.getuid)("reaps crashed Hermes files on the next run without exposing credentials", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-crash-"));
     const previous = process.env.TMPDIR;
@@ -166,6 +195,7 @@ describePostgres("Hermes run authentication", () => {
       await fs.utimes(oldActive, old, old);
       await fs.utimes(path.dirname(oldActive), old, old);
       const failed = await leaveFile("failed");
+      const cancelled = await leaveFile("cancelled");
       const instance = process.env.PAPERCLIP_INSTANCE_ID;
       let foreign: string;
       try {
@@ -176,7 +206,7 @@ describePostgres("Hermes run authentication", () => {
         else process.env.PAPERCLIP_INSTANCE_ID = instance;
       }
       unlink.mockImplementation(async file => {
-        if (file === failed) throw new Error(await fs.readFile(failed, "utf8"));
+        if (file === failed || file === cancelled) throw new Error(await fs.readFile(file, "utf8"));
         return original(file);
       });
       await start();
@@ -187,12 +217,16 @@ describePostgres("Hermes run authentication", () => {
       await fs.access(foreign);
       await fs.access(failed);
       expect(unlink).toHaveBeenCalledWith(failed);
+      expect(unlink).toHaveBeenCalledWith(cancelled);
       unlink.mockImplementation(original);
       await start();
       await expect(fs.stat(failed)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.stat(cancelled)).rejects.toMatchObject({ code: "ENOENT" });
       const logs = JSON.stringify([warnings.mock.calls, errors.mock.calls],
         (_, value) => value instanceof Error ? value.message : value);
       expect(/CANARY|eyJ[\w-]+\.[\w-]+\.[\w-]+/.test(logs)).toBe(false);
+      const cleanupWarnings = warnings.mock.calls.filter(([, message]) => message === "Hermes run file cleanup failed");
+      expect(cleanupWarnings).toEqual([[{ failureCount: 2 }, "Hermes run file cleanup failed"]]);
     } finally {
       unlink.mockRestore();
       warnings.mockRestore();

@@ -19,7 +19,8 @@ export async function cleanupRunEnvFiles(
   identify: (token: string) => string | undefined,
   findActive: (ids: string[]) => Promise<Set<string>>,
 ) {
-  if (!process.getuid) return;
+  if (!process.getuid) return 0;
+  let failureCount = 0;
   const root = os.tmpdir();
   const uid = process.getuid();
   const cutoff = Date.now() - 48 * 60 * 60 * 1000;
@@ -51,8 +52,9 @@ export async function cleanupRunEnvFiles(
         }
       }
       if (id || expired) candidates.push({ file, id, ino: info.ino });
-    } catch {
-      // Concurrent cleanup or an unreadable file. Never log file data or errors.
+    } catch (error) {
+      // Another sweep or the run's own cleanup can remove a file first.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failureCount++;
     }
   }
   const ids = [...new Set(candidates.flatMap(({ id }) => id ? [id] : []))];
@@ -63,10 +65,11 @@ export async function cleanupRunEnvFiles(
       if ((await fs.lstat(file)).ino !== ino) continue;
       await fs.unlink(file);
       await fs.rmdir(path.dirname(file));
-    } catch {
-      // Only remove our file, never a discovered directory tree. Retry next run.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failureCount++;
     }
   }
+  return failureCount;
 }
 
 // Keep credentials outside the checkout, workspace snapshots and file sync.

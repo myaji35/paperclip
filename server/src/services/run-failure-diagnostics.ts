@@ -155,6 +155,14 @@ const PUBLIC_ENV_KEYS = new Set([
   "XPC_SERVICE_NAME", "VITEST_POOL_ID", "VITEST_WORKER_ID",
   "PAPERCLIP_AGENT_ID", "PAPERCLIP_COMPANY_ID", "PAPERCLIP_RUN_ID", "PAPERCLIP_TASK_ID",
 ]);
+// npm 11 sets EDITOR and COLOR and quotes the POSIX executable in
+// npm_lifecycle_script. A full script can contain credentials, so match exactly.
+const NPM_EXEC_DEFAULTS = new Map<string, readonly string[]>([
+  ["EDITOR", ["vi"]],
+  ["COLOR", ["0", "1"]],
+  ["npm_lifecycle_script", ["'node'", "'vitest'"]],
+]);
+
 const PUBLIC_BOOLEAN_ENV_KEYS = new Set([
   "OPENCODE_ALLOW_ALL_MODELS", "CLAUDE_CODE_USE_BEDROCK", "GOOGLE_GENAI_USE_GCA",
   "CI", "NO_COLOR", "FORCE_COLOR",
@@ -187,8 +195,7 @@ export function collectRunFailureSecretValues(
     const publicSetting = (inherited && (
       PUBLIC_ENV_KEYS.has(key.toUpperCase()) ||
       (PUBLIC_NUMBER_ENV_KEYS.has(key.toUpperCase()) && /^\d+$/.test(value)) ||
-      // npm exec sets this default. Treating "vi" as a credential corrupts "service".
-      (key === "EDITOR" && value === "vi") ||
+      NPM_EXEC_DEFAULTS.get(key)?.includes(value) ||
       (key === "BASE_URL" && value === "/") ||
       (key === "MODE" && /^(?:test|development|production)$/.test(value)) ||
       (key === "PAPERCLIP_SENTRY_RUN_FAILURES" && /^(?:off|unexpected|all)$/.test(value))
