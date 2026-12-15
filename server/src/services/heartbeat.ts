@@ -70,6 +70,7 @@ export {
 import {
   isProcessAlive,
   createHeartbeatRecovery,
+  cleanupHermesRunFiles,
 } from "./heartbeat/recovery.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
@@ -1939,6 +1940,8 @@ export function heartbeatService(
       if (selectedAdapter && selectedAdapter !== agent.adapterType) {
         throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
       }
+
+      if (agent.adapterType === "hermes_local") await cleanupHermesRunFiles(db);
 
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
       const resumingAdmittedConversationTurn = !!runOptions.nativeLeaseOwner
