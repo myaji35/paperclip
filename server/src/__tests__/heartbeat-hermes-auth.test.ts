@@ -11,8 +11,8 @@ import { logger } from "../middleware/logger.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, vi, describe, expect, it } from "vitest";
-import { activityLog, issueRecoveryActions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
-import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
+import { activityLog, issueComments, issueRecoveryActions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.js";
 import * as heartbeatRecovery from "../services/heartbeat/recovery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -24,6 +24,7 @@ if (!support.supported) console.warn(`Skipping Hermes authentication tests: ${su
 describePostgres("Hermes run authentication", () => {
   const adapterTypes = ["hermes_local", "hermes_gateway"];
   const captured = new Map<string, AdapterExecutionContext>();
+  let report: ((ctx: AdapterExecutionContext) => Promise<AdapterExecutionResult>) | undefined;
   let behavior = "authenticate";
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -47,6 +48,7 @@ describePostgres("Hermes run authentication", () => {
           app.get("/api/agents/me", (req, res) => res.sendStatus(req.actor.source === "agent_jwt" ? 200 : 401));
           await request(app).get("/api/agents/me").set("Authorization", "Bearer " + ctx.authToken).expect(200);
         }
+        if (report) return report(ctx);
         if (behavior === "reject") {
           return { exitCode: 0, signal: null, timedOut: false, errorCode: "paperclip_auth_failed",
             errorMessage: "Paperclip rejected run credentials" };
@@ -255,6 +257,90 @@ describePostgres("Hermes run authentication", () => {
       expect(finished.status).toBe("succeeded");
     } finally {
       observe.mockRestore();
+      behavior = "authenticate";
+    }
+  }, 30_000);
+
+  it.each([
+    ["rejected", "failed"],
+    ["rejected with empty message", "failed"],
+    ["rejected with empty message after comment", "failed"],
+    ["unavailable with empty message", "failed"],
+    ["open assignment", "failed"],
+    ["comment", "succeeded"],
+    ["done", "succeeded"],
+    ["reassigned", "succeeded"],
+    ["no JWT", "failed"],
+    ["gateway", "failed"],
+    ["conversation", "failed"],
+    ["skill_test", "failed"],
+    ["nonzero exit", "failed"],
+    ["signal", "failed"],
+    ["timeout", "timed_out"],
+    ["cancelled", "cancelled"],
+  ])("settles Hermes auth self-report with %s as %s", async (scenario, status) => {
+    const f = await seed(scenario === "gateway" ? "hermes_gateway" : "hermes_local");
+    if (scenario === "skill_test") {
+      await db.update(issues).set({ workMode: "skill_test" }).where(eq(issues.id, f.issueId));
+    }
+    const emptyMessage = scenario.includes("empty message");
+    const errorCode = scenario.startsWith("rejected") ? "paperclip_auth_failed" : "paperclip_auth_unavailable";
+    behavior = scenario === "no JWT" || scenario === "rejected with empty message" ? "silent" : "authenticate";
+    report = async ({ runId }) => {
+      if (scenario === "done") {
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+      } else if (scenario === "reassigned") {
+        const assigneeAgentId = randomUUID();
+        await db.insert(agents).values({
+          id: assigneeAgentId, companyId: f.companyId, name: "New assignee", adapterType: "hermes_local", status: "idle",
+        });
+        await db.update(issues).set({ assigneeAgentId }).where(eq(issues.id, f.issueId));
+      } else if (scenario !== "open assignment" && !scenario.endsWith("empty message")) {
+        await db.insert(issueComments).values({
+          companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, createdByRunId: runId, body: "Progress",
+        });
+      }
+      return {
+        errorCode,
+        errorMessage: emptyMessage
+          ? ""
+          : scenario === "rejected"
+            ? "Paperclip rejected the run credentials."
+            : "Paperclip credentials are unavailable to Hermes tools.",
+        exitCode: scenario === "nonzero exit" ? 1 : 0,
+        signal: scenario === "signal" ? "SIGTERM" : null,
+        timedOut: scenario === "timeout",
+        resultJson: { status: scenario === "cancelled" ? "cancelled" : "completed" },
+      };
+    };
+    try {
+      const run = await heartbeat.wakeup(f.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: "issue_assigned",
+        payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, conversationMode: scenario === "conversation" },
+      });
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await heartbeat.drainActiveRunExecutions();
+      const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect(captured.has(run!.id)).toBe(true);
+      expect(finished.status).toBe(status);
+      if (status === "succeeded") {
+        expect(finished.errorCode).toBeNull();
+        expect(finished.error).toBeNull();
+        expect(finished.resultJson).toMatchObject({
+          status: "completed",
+          paperclipAuthSelfReportIgnored: {
+            errorCode,
+            reason: scenario === "comment" ? "run_jwt_used_and_run_commented" : "run_jwt_used_and_assignment_changed",
+          },
+        });
+      } else {
+        expect(finished.resultJson?.paperclipAuthSelfReportIgnored).toBeUndefined();
+        if (status === "failed") expect(finished.errorCode).toBe(errorCode);
+      }
+      const events = await db.select().from(activityLog).where(eq(activityLog.runId, run!.id));
+      expect(events.some(row => row.action === "heartbeat.paperclip_auth_failed")).toBe(status === "failed");
+    } finally {
+      report = undefined;
       behavior = "authenticate";
     }
   }, 30_000);
