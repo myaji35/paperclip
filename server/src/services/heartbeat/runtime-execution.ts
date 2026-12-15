@@ -38,7 +38,7 @@ import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { observeRunJwt } from "../run-jwt-usage.js";
 import { issues, issueComments, heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
@@ -886,20 +886,38 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
-      if (issueId && jwtObservation && !jwtObservation.used() && adapterResult.exitCode === 0 &&
-          !adapterResult.timedOut && !adapterResult.signal && !adapterResult.errorMessage &&
-          adapterResult.resultJson?.status !== "cancelled") {
-        // Re-read before automatic final comments. A concurrent disposition,
-        // reassignment or a comment saved by this run takes precedence.
-        const [openAssignment] = await db.select({ id: issues.id }).from(issues)
+      const jwtUsed = jwtObservation?.used();
+      const checkSelfReport = jwtUsed && adapterResult.errorCode === "paperclip_auth_unavailable";
+      const checkMissingJwt = !jwtUsed && !adapterResult.errorMessage && adapterResult.errorCode !== "paperclip_auth_failed";
+      if (issueId && jwtObservation && adapterResult.exitCode === 0 &&
+          !adapterResult.timedOut && !adapterResult.signal && adapterResult.resultJson?.status !== "cancelled" &&
+          (checkSelfReport || checkMissingJwt)) {
+        // Re-read before automatic final comments. A missing issue is not evidence of work.
+        const [issue] = await db.select({
+          assigneeAgentId: issues.assigneeAgentId,
+          status: issues.status,
+          commentId: issueComments.id,
+        }).from(issues)
           .leftJoin(issueComments, and(
             eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issues.id),
             eq(issueComments.createdByRunId, run.id),
           ))
-          .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
-            eq(issues.assigneeAgentId, agent.id), inArray(issues.status, ["todo", "in_progress"]),
-            isNull(issueComments.id))).limit(1);
-        if (openAssignment && !jwtObservation.used()) {
+          .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))).limit(1);
+        const openAssignment = issue?.assigneeAgentId === agent.id && ["todo", "in_progress"].includes(issue.status);
+        if (issue && checkSelfReport && (issue.commentId || !openAssignment)) {
+          adapterResult = {
+            ...adapterResult,
+            errorCode: null,
+            errorMessage: null,
+            resultJson: {
+              ...adapterResult.resultJson,
+              paperclipAuthSelfReportIgnored: {
+                errorCode: adapterResult.errorCode,
+                reason: issue.commentId ? "run_jwt_used_and_run_commented" : "run_jwt_used_and_assignment_changed",
+              },
+            },
+          };
+        } else if (openAssignment && !issue.commentId && !jwtObservation.used()) {
           adapterResult = {
             ...adapterResult,
             errorCode: "paperclip_auth_unavailable",
