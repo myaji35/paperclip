@@ -28,9 +28,11 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => {
 });
 
 // Mock fs and path resolution to avoid real file reads in execute()
-vi.mock("node:fs/promises", () => ({
+vi.mock("node:fs/promises", async (importOriginal) => ({
   readFile: vi.fn(async () => ""),
   writeFile: vi.fn(async () => undefined),
+  // Exercise the real temporary run file and its file handle operations.
+  default: await importOriginal<typeof import("node:fs/promises")>(),
   mkdir: vi.fn(async () => undefined),
   rm: vi.fn(async () => undefined),
   access: vi.fn(async () => undefined),
@@ -223,6 +225,93 @@ describe("hermes-local adapter onSpawn forwarding", () => {
     } finally {
       if (previousApiKey === undefined) delete process.env.PAPERCLIP_API_KEY;
       else process.env.PAPERCLIP_API_KEY = previousApiKey;
+    }
+  });
+});
+
+describe("Paperclip authentication in Hermes output", () => {
+  it.each([
+    ["Paperclip API 401 Empty bearer token", "paperclip_auth_failed"],
+    ["Empty bearer token; provide valid agent credentials and retry", "paperclip_auth_failed"],
+    ["Paperclip API HTTP 403 Forbidden", undefined],
+    ["Paperclip 403: agent lacks permission to assign issue", undefined],
+    ["Paperclip 403: Agent record is missing or belongs to another company", "paperclip_auth_failed"],
+    ["422 agent_jwt_run_id_mismatch", "paperclip_auth_failed"],
+    ["PAPERCLIP_API_KEY missing", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_API_KEY=missing", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_API_KEY: parameter null or not set", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_TASK_ID: unbound variable", undefined],
+    ["PAPERCLIP_TASK_ID missing", undefined],
+    ["PAPERCLIP_TASK_ID missing\nPAPERCLIP_API_KEY missing", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_WAKE_REASON=unset", undefined],
+    ["PAPERCLIP_WAKE_COMMENT_ID missing", undefined],
+    ["실행 환경에 Paperclip 인증 정보가 없어 등록하지 못했습니다", "paperclip_auth_unavailable"],
+    ["GitHub API 401 Unauthorized", undefined],
+    ["Paperclip task completed. External API 401", undefined],
+    ["No assignments", undefined],
+  ])("classifies %s", async (stdout, expected) => {
+    const { ctx } = makeCtx();
+    vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+      exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: null, startedAt: null,
+    });
+    const result = await execute({ ...ctx, context: {} });
+    expect(result.errorCode).toBe(expected);
+    expect(Boolean(result.errorMessage)).toBe(Boolean(expected));
+  });
+
+  it.each([
+    ["PAPERCLIP_TASK_ID: unbound variable", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_WAKE_REASON=unset", undefined],
+    ["PAPERCLIP_WAKE_COMMENT_ID missing", undefined],
+    [[
+      "PAPERCLIP_API_KEY=set",
+      "PAPERCLIP_API_URL=set",
+      "PAPERCLIP_RUN_ID=set",
+      "PAPERCLIP_TASK_ID=set",
+      "PAPERCLIP_AGENT_ID=set",
+      "PAPERCLIP_COMPANY_ID=set",
+      "PAPERCLIP_WAKE_REASON=set",
+      "PAPERCLIP_WAKE_COMMENT_ID=unset",
+    ].join("\n"), undefined],
+  ])("checks task-scoped diagnostics with an assignment: %s", async (stdout, expected) => {
+    const { ctx } = makeCtx();
+    vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+      exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: null, startedAt: null,
+    });
+    const result = await execute({ ...ctx, authToken: "fixture-credential" });
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBe(expected);
+    expect(Boolean(result.errorMessage)).toBe(Boolean(expected));
+  });
+
+  it("preserves a provider failure after a missing key diagnostic", async () => {
+    const { ctx } = makeCtx();
+    vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+      exitCode: 1, signal: null, timedOut: false, stdout: "PAPERCLIP_API_KEY missing",
+      stderr: "Error: provider quota exhausted (429)", pid: null, startedAt: null,
+    });
+    const result = await execute(ctx);
+    expect(result.errorMessage).toBe("Error: provider quota exhausted (429)");
+    expect(result.errorCode).toBeUndefined();
+  });
+
+  it("allows conversation turns without a token", async () => {
+    const { ctx } = makeCtx();
+    const result = await execute({ ...ctx, context: { ...ctx.context, conversationMode: true } });
+    expect(result.errorCode).toBeUndefined();
+    expect(result.errorMessage).toBeUndefined();
+  });
+
+  it("drops inherited credentials and reports unavailable auth for issue work", async () => {
+    vi.stubEnv("PAPERCLIP_API_KEY", "synthetic-parent");
+    try {
+      const { ctx } = makeCtx();
+      const result = await execute(ctx);
+      const env = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![3].env;
+      expect(Boolean(env.PAPERCLIP_API_KEY || env.PAPERCLIP_RUN_ENV_FILE)).toBe(false);
+      expect(result.errorCode).toBe("paperclip_auth_unavailable");
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });

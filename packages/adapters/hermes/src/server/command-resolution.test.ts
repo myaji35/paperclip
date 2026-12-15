@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { HERMES_CLI } from "../shared/constants.js";
 import { execute, resolveHermesCommand } from "./execute.js";
@@ -29,6 +29,10 @@ test("testEnvironment accepts config.command when hermesCommand is absent", asyn
     );
     await chmod(cliPath, 0o755);
 
+    await writeFile(path.join(tempDir, "python3"), "#!/bin/sh\necho Python 3.11.0\n", { mode: 0o755 });
+    vi.stubEnv("PATH", tempDir);
+    vi.stubEnv("HOME", tempDir);
+    vi.stubEnv("USERPROFILE", tempDir);
     const result = await testEnvironment({
       companyId: "company-test",
       adapterType: "hermes_local",
@@ -43,6 +47,7 @@ test("testEnvironment accepts config.command when hermesCommand is absent", asyn
       (check) => check.code === "hermes_version" && check.message.includes("fake-hermes 1.2.3"),
     )).toBe(true);
   } finally {
+    vi.unstubAllEnvs();
     await rm(tempDir, { recursive: true, force: true });
   }
 });

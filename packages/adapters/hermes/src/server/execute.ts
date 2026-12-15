@@ -52,6 +52,7 @@ import {
   detectModel,
   resolveProvider,
 } from "./detect-model.js";
+import { paperclipAuthError, withRunEnv } from "./paperclip-auth.js";
 import { reconcileHermesPaperclipSkills } from "./skills.js";
 
 // ---------------------------------------------------------------------------
@@ -96,6 +97,7 @@ const HERMES_RUNTIME_IDENTITY_TEMPLATE = [
   "- Agent ID: {{agent.id}}",
   "- Company ID: {{agent.companyId}}",
   "- Run ID: {{run.id}}",
+  "{{#taskId}}- Task ID: {{taskId}}{{/taskId}}",
   "- API base: {{paperclipApiUrl}}",
 ].join("\n");
 
@@ -213,7 +215,7 @@ export function buildPrompt(
     ? renderTemplate(renderConditionalSections(template, vars), vars)
     : "";
   return joinPromptSections([
-    renderTemplate(HERMES_RUNTIME_IDENTITY_TEMPLATE, vars),
+    renderTemplate(renderConditionalSections(HERMES_RUNTIME_IDENTITY_TEMPLATE, vars), vars),
     wakePrompt,
     sessionHandoffMarkdown,
     taskContextMarkdown,
@@ -522,7 +524,10 @@ export async function execute(
   delete env.PAPERCLIP_API_KEY;
   // Wake context travels in the prompt; drop both inherited and configured copies.
   delete env.PAPERCLIP_WAKE_PAYLOAD_JSON;
-  if ((ctx as any).authToken) env.PAPERCLIP_API_KEY = (ctx as any).authToken;
+  if (ctx.authToken) env.PAPERCLIP_API_KEY = ctx.authToken;
+  delete env.PAPERCLIP_TASK_ID;
+  delete env.PAPERCLIP_WAKE_REASON;
+  delete env.PAPERCLIP_WAKE_COMMENT_ID;
 
   // BUG FIX: Read task context from ctx.context (wake context), not ctx.config (adapter config)
   const ctxContext = (ctx as any).context || {};
@@ -582,17 +587,37 @@ export async function execute(
     return ctx.onLog(stream, chunk);
   };
 
-  const result = await runChildProcess(ctx.runId, hermesCmd, args, {
-    cwd,
-    env,
-    timeoutSec,
-    graceSec,
-    onLog: wrappedOnLog,
-    onSpawn: ctx.onSpawn,
+  const secrets = [ctx.authToken, ctx.runtimeTools?.bearerToken].filter((value): value is string => Boolean(value));
+  const redact = (text: string) => secrets.reduce((out, value) => out.replaceAll(value, "[REDACTED]"), text);
+  // A subprocess can split a credential across writes to either stream.
+  const pending = { stdout: "", stderr: "" };
+  const safeLog = async (stream: "stdout" | "stderr", chunk: string) => {
+    const text = redact(pending[stream] + chunk);
+    let held = 0;
+    for (const secret of secrets) {
+      for (let size = Math.min(text.length, secret.length - 1); size > held; size--) {
+        if (text.endsWith(secret.slice(0, size))) { held = size; break; }
+      }
+    }
+    pending[stream] = text.slice(text.length - held);
+    if (text.length > held) await wrappedOnLog(stream, text.slice(0, text.length - held));
+  };
+  const result = await withRunEnv(env, async (guidance) => {
+    args[2] = redact(joinPromptSections([prompt, guidance]));
+    return runChildProcess(ctx.runId, hermesCmd, args, {
+      cwd, env, timeoutSec, graceSec,
+      onLog: safeLog,
+      onSpawn: ctx.onSpawn,
+    });
   });
 
-  // ── Parse output ───────────────────────────────────────────────────────
-  const parsed = parseHermesOutput(result.stdout || "", result.stderr || "");
+  for (const stream of ["stdout", "stderr"] as const) {
+    const tail = pending[stream];
+    if (tail) await wrappedOnLog(stream, tail.length < 8 ? tail : "[REDACTED]");
+  }
+  const stdout = redact(result.stdout || "");
+  const stderr = redact(result.stderr || "");
+  const parsed = parseHermesOutput(stdout, stderr);
 
   await ctx.onLog(
     "stdout",
@@ -611,7 +636,14 @@ export async function execute(
     model,
   };
 
-  if (parsed.errorMessage) {
+  const authError = result.exitCode === 0 && !result.timedOut && !result.signal &&
+    paperclipAuthError(stdout + "\n" + stderr, {
+      hasTask: Boolean(envTaskId),
+      missingKey: Boolean(envTaskId) && !ctx.authToken && ctxContext.conversationMode !== true,
+    });
+  if (authError) {
+    Object.assign(executionResult, authError);
+  } else if (parsed.errorMessage) {
     executionResult.errorMessage = parsed.errorMessage;
   } else if (!result.timedOut && typeof result.exitCode === "number" && result.exitCode !== 0) {
     executionResult.errorMessage = `Hermes exited with code ${result.exitCode}`;

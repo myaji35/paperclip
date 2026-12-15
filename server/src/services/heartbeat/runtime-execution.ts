@@ -38,8 +38,9 @@ import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
-import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { observeRunJwt } from "../run-jwt-usage.js";
+import { issues, issueComments, heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
@@ -490,6 +491,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const usageRecorder = await measureRunPhase("execution.usage_startup", () =>
     createRunUsageRecorder(db, { companyId: run.companyId, runId: run.id, adapterType: agent.adapterType }));
   input.effects.onUsageCaptureReady(usageRecorder.persistFailure);
+  let jwtObservation: ReturnType<typeof observeRunJwt> | undefined;
   let adapterResult: AdapterExecutionResult;
   const runGoalControlRequestId = readNonEmptyString(
     context.goalControlRequestId,
@@ -796,6 +798,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             input.effects.onLegacyAdapterEntered();
+            if (agent.adapterType === "hermes_local" && issueId && !isConversation(issueContext) &&
+                context.conversationMode !== true && issueRef?.workMode !== "skill_test") {
+              jwtObservation = observeRunJwt(run.id);
+            }
             return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
               agentIdentity,
@@ -880,6 +886,27 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
+      if (issueId && jwtObservation && !jwtObservation.used() && adapterResult.exitCode === 0 &&
+          !adapterResult.timedOut && !adapterResult.signal && !adapterResult.errorMessage &&
+          adapterResult.resultJson?.status !== "cancelled") {
+        // Re-read before automatic final comments. A concurrent disposition,
+        // reassignment or a comment saved by this run takes precedence.
+        const [openAssignment] = await db.select({ id: issues.id }).from(issues)
+          .leftJoin(issueComments, and(
+            eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issues.id),
+            eq(issueComments.createdByRunId, run.id),
+          ))
+          .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
+            eq(issues.assigneeAgentId, agent.id), inArray(issues.status, ["todo", "in_progress"]),
+            isNull(issueComments.id))).limit(1);
+        if (openAssignment && !jwtObservation.used()) {
+          adapterResult = {
+            ...adapterResult,
+            errorCode: "paperclip_auth_unavailable",
+            errorMessage: "No Paperclip run JWT request or issue disposition observed. Check Hermes credential delivery.",
+          };
+        }
+      }
     }
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)
@@ -1144,6 +1171,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     }
     throw adapterErr;
   } finally {
+    jwtObservation?.dispose();
     try {
       if (!preserveRunGatewayTokens) await revokeHeartbeatRunGatewayTokens({
         db,

@@ -161,6 +161,24 @@ Hermes receives Paperclip runtime identity through environment variables:
 - `PAPERCLIP_API_KEY`
 - `PAPERCLIP_RUN_ID`
 
+The local adapter discards inherited and `config.env` values for `PAPERCLIP_TASK_ID`, `PAPERCLIP_WAKE_REASON`, and `PAPERCLIP_WAKE_COMMENT_ID` before applying the current wake context and top-level config fallbacks.
+
+For `hermes_local` with a same-host session gateway, the adapter creates a
+private temporary directory per authenticated invocation and removes the
+0600 shell file on exit. On POSIX hosts each local Hermes run also checks for files
+left after a crash. A valid local Hermes JWT identifies the run. A terminal
+or missing database row permits immediate removal. Active runs keep their
+files. The 48-hour fallback covers old files without a verifiable token.
+A failed database lookup defers cleanup until the next local Hermes run.
+A single warning reports only the failure count for the sweep.
+
+Each fresh or resumed turn assigns the current
+`PAPERCLIP_RUN_ENV_FILE` path before sourcing it, even if Hermes
+`terminal.client_env_passthrough` omits the variable. Follow the current turn's
+instructions in a subshell before each request. Never print or copy the file. A missing
+run JWT request on an undisposed local assignment can fail the run with
+`paperclip_auth_unavailable`. Check credential delivery before retrying.
+
 Prompts should reference those variables directly. Command output may redact
 secret values, so do not copy printed tokens into comments or config. Use
 `Authorization: Bearer $PAPERCLIP_API_KEY` on Paperclip API requests and

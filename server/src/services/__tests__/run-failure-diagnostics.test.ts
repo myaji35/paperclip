@@ -516,6 +516,35 @@ describe("run failure diagnostics", () => {
     expect(result.text).not.toContain("***[REDACTED]");
   });
 
+  it("recognizes the inherited npm editor but still masks short credentials inside words", () => {
+    const env = { EDITOR: "vi" };
+    expect(collectRunFailureSecretValues(env, [], true)).toEqual([]);
+    expect(collectRunFailureSecretValues(env)).toEqual(["vi"]);
+    expect(collectRunFailureSecretValues(env, ["EDITOR"], true)).toEqual(["vi"]);
+    expect(collectRunFailureSecretValues({ EDITOR: "opaque" }, [], true)).toEqual(["opaque"]);
+    const secrets = collectRunFailureSecretValues({ ...env, CUSTOM_BINDING: "vi" }, [], true);
+    expect(redactRunFailureSecretValues("service", secrets)).toBe("ser***REDACTED***ce");
+  });
+
+  it.each(["0", "1"])("preserves timestamps and durations under inherited npm COLOR=%s", color => {
+    const env = { COLOR: color, EDITOR: "vi", npm_lifecycle_script: "'vitest'" };
+    const message = "2026-12-10T00:00:00Z service took 300s";
+    const inherited = collectRunFailureSecretValues(env, [], true);
+    expect(redactRunFailureSecretValues(message, inherited)).toBe(message);
+    expect(inherited).toEqual([]);
+    const declared = collectRunFailureSecretValues(env, ["COLOR", "EDITOR"], true);
+    expect(redactRunFailureSecretValues(color + "vi", declared)).toBe("***REDACTED******REDACTED***");
+    expect(collectRunFailureSecretValues({ COLOR: color })).toEqual([color]);
+  });
+
+  it("allows only exact npm command defaults and protects arbitrary lifecycle scripts", () => {
+    const env = { npm_lifecycle_script: "'node'" };
+    expect(collectRunFailureSecretValues(env, [], true)).toEqual([]);
+    expect(collectRunFailureSecretValues(env, ["npm_lifecycle_script"], true)).toEqual(["'node'"]);
+    expect(collectRunFailureSecretValues({ npm_lifecycle_script: "'node' private", COLOR: "2" }, [], true))
+      .toEqual(["'node' private", "2"]);
+  });
+
   it("preserves known boolean and numeric settings without exempting unknown or declared secrets", () => {
     const env = { PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_DB_BACKUP_RETENTION_DAYS: "1" };
     expect(collectRunFailureSecretValues(env, [], true)).toEqual([]);

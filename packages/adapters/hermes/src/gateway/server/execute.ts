@@ -1,3 +1,4 @@
+import { paperclipServerAuthError } from "../../server/paperclip-auth.js";
 import type {
   AdapterExecutionContext,
   AdapterExecutionResult,
@@ -766,7 +767,8 @@ export function mapFinalResultForTest(input: {
     timedOut: false,
     provider: "hermes_gateway",
     model: extractModel(payload),
-    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : {}),
+    // Gateway uses stored credentials. Revisit self-reports in the G1–G3 PR.
+    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : paperclipServerAuthError(output)),
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(costUsd !== null ? { costUsd } : {}),
