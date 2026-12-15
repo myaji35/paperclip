@@ -367,13 +367,9 @@ export async function execute(
   // The server adds this runtime inventory at the run boundary. Requiring the
   // marker avoids touching a developer's real Hermes home in direct unit or
   // library calls that did not opt into Paperclip runtime skills.
-  let skillHome: string | undefined;
   if (Object.prototype.hasOwnProperty.call(config, "paperclipRuntimeSkills")) {
     try {
-      const { home, desiredSkills: selectedSkills } = await reconcileHermesPaperclipSkills(
-        config, ctx.agent.companyId, ctx.agent.id,
-      );
-      skillHome = home;
+      const selectedSkills = await reconcileHermesPaperclipSkills(config);
       if (selectedSkills.length > 0) {
         await ctx.onLog(
           "stdout",
@@ -508,7 +504,6 @@ export async function execute(
     ...(userEnv && typeof userEnv === "object" ? userEnv : {}),
     ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
-    ...(skillHome ? { HERMES_HOME: skillHome } : {}),
   };
 
   // Scope the overlay to this child process. Read the current bundle on every

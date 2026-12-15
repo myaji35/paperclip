@@ -372,19 +372,7 @@ billing, model behavior, or measured token savings.
 The adapter scans two skill sources and merges them:
 
 - **Paperclip-managed skills** — bundled with the adapter, togglable from the UI
-- **Hermes-native skills** — from `~/.hermes/skills/`, read-only in the UI
-
-For runs with a Paperclip skill inventory, the adapter sets the child process's
-`HERMES_HOME` to `<base>/.paperclip/<hash>`. The hash covers the company, agent
-and skill paths. Changing a selected version creates a separate home so an
-active run keeps its original links. Managed names take precedence in that
-home. Global skill files and links stay in place, and legacy Paperclip version
-links are excluded from native discovery.
-
-The base is the configured Hermes home (default `~/.hermes`). Existing
-`config.yaml`, `.env`, `auth.json`, `SOUL.md`, `state.db`, `sessions` and
-`memories` are linked from the base. State created only in a scoped home
-stays there. The adapter retains previous homes for running processes.
+- **Hermes-native skills** — from `~/.hermes/skills/`, read-only, always loaded
 
 The `listSkills` / `syncSkills` APIs expose a unified snapshot so the
 Paperclip UI can display both managed and native skills in one view.
