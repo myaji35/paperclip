@@ -29,8 +29,11 @@ describePostgres("Hermes run authentication", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
+  let tempRoot: string | undefined;
 
   beforeAll(async () => {
+    tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "heartbeat-hermes-auth-tmp-"));
+    vi.stubEnv("TMPDIR", tempRoot);
     vi.stubEnv("BETTER_AUTH_SECRET", "");
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "test-secret");
     temporary = await startEmbeddedPostgresTestDatabase("heartbeat-hermes-auth-");
@@ -69,6 +72,7 @@ describePostgres("Hermes run authentication", () => {
       await temporary?.cleanup();
     } finally {
       vi.unstubAllEnvs();
+      if (tempRoot) await fs.rm(tempRoot, { recursive: true, force: true });
     }
   });
   async function seed(adapterType: string, withIssue = true) {
@@ -154,12 +158,81 @@ describePostgres("Hermes run authentication", () => {
     }
   });
 
+  async function leaveFinishedRunFile() {
+    const owner = await seed("hermes_local", false);
+    const id = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id, companyId: owner.companyId, agentId: owner.agentId, invocationSource: "on_demand", status: "succeeded",
+    });
+    const token = createLocalAgentJwt(owner.agentId, owner.companyId, "hermes_local", id)!;
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-run-"));
+    const file = path.join(dir, "run.env");
+    await fs.writeFile(file, `export PAPERCLIP_API_KEY='${token}'\nexport PAPERCLIP_RUN_ID='${id}'\n`, { mode: 0o600 });
+    return file;
+  }
+
+  // Only the cleanup query stalls. Heartbeat admission and execution use the real database.
+  function stalledLookup() {
+    const rows = Promise.withResolvers<{ id: string; status: string }[]>();
+    const where = vi.fn(() => rows.promise);
+    const lookupDb = { select: () => ({ from: () => ({ where }) }) } as unknown as typeof db;
+    return { lookupDb, where, release: () => rows.resolve([]) };
+  }
+
+  it.skipIf(!process.getuid)("starts hermes_local when the cleanup lookup hangs", async () => {
+    const next = await seed("hermes_local", false);
+    const file = await leaveFinishedRunFile();
+    const lookup = stalledLookup();
+    const sweep = heartbeatRecovery.cleanupHermesRunFiles;
+    const cleanup = vi.spyOn(heartbeatRecovery, "cleanupHermesRunFiles")
+      .mockImplementation(() => sweep(lookup.lookupDb, { lookupTimeoutMs: 100 }));
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      const run = await heartbeat.wakeup(next.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: "manual",
+      });
+      await heartbeat.resumeQueuedRunsForAgent(next.companyId, next.agentId);
+      await vi.waitFor(() => expect(captured.has(run!.id)).toBe(true), { timeout: 2000 });
+      expect(lookup.where).toHaveBeenCalledOnce();
+      await fs.access(file);
+      expect(warn.mock.calls.filter(([, message]) => message === "Hermes run file cleanup failed"))
+        .toEqual([[{ failureCount: 1 }, "Hermes run file cleanup failed"]]);
+    } finally {
+      lookup.release();
+      cleanup.mockRestore();
+      warn.mockRestore();
+      await heartbeat.drainActiveRunExecutions();
+      await fs.rm(path.dirname(file), { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!process.getuid)("ignores a cleanup lookup that resolves after timeout", async () => {
+    const file = await leaveFinishedRunFile();
+    const lookup = stalledLookup();
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      const sweep = heartbeatRecovery.cleanupHermesRunFiles(lookup.lookupDb, { lookupTimeoutMs: 50 });
+      await vi.waitFor(() => expect(lookup.where).toHaveBeenCalledOnce());
+      await new Promise(resolve => setTimeout(resolve, 150));
+      lookup.release();
+      await sweep;
+      await fs.access(file);
+      expect(warn.mock.calls).toEqual([[{ failureCount: 1 }, "Hermes run file cleanup failed"]]);
+    } finally {
+      lookup.release();
+      warn.mockRestore();
+      await fs.rm(path.dirname(file), { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(!process.getuid)("reaps crashed Hermes files on the next run without exposing credentials", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-crash-"));
     const previous = process.env.TMPDIR;
     process.env.TMPDIR = root;
     const warnings = vi.spyOn(logger, "warn");
     const errors = vi.spyOn(logger, "error");
+    const info = vi.spyOn(logger, "info");
+    const debug = vi.spyOn(logger, "debug");
     const original = fs.unlink.bind(fs);
     const unlink = vi.spyOn(fs, "unlink");
     try {
@@ -224,7 +297,7 @@ describePostgres("Hermes run authentication", () => {
       await start();
       await expect(fs.stat(failed)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(fs.stat(cancelled)).rejects.toMatchObject({ code: "ENOENT" });
-      const logs = JSON.stringify([warnings.mock.calls, errors.mock.calls],
+      const logs = JSON.stringify([warnings.mock.calls, errors.mock.calls, info.mock.calls, debug.mock.calls],
         (_, value) => value instanceof Error ? value.message : value);
       expect(/CANARY|eyJ[\w-]+\.[\w-]+\.[\w-]+/.test(logs)).toBe(false);
       const cleanupWarnings = warnings.mock.calls.filter(([, message]) => message === "Hermes run file cleanup failed");
@@ -233,6 +306,8 @@ describePostgres("Hermes run authentication", () => {
       unlink.mockRestore();
       warnings.mockRestore();
       errors.mockRestore();
+      info.mockRestore();
+      debug.mockRestore();
       if (previous === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = previous;
       await fs.rm(root, { recursive: true, force: true });
