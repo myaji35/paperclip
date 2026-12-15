@@ -262,12 +262,41 @@ describePostgres("Hermes run authentication", () => {
   }, 30_000);
 
   it.each([
+    ["gateway", "paperclip_auth_failed", "", "Paperclip rejected the run credentials."],
+    ["taskless", "paperclip_auth_unavailable", null, "Paperclip credentials are unavailable to Hermes tools."],
+    ["conversationMode", "paperclip_auth_failed", "", "Paperclip rejected the run credentials."],
+    ["gateway", null, "", null],
+  ])("settles %s with empty message and code %s without JWT observation", async (scenario, errorCode, errorMessage, error) => {
+    const conversationMode = scenario === "conversationMode";
+    const f = await seed(scenario === "gateway" ? "hermes_gateway" : "hermes_local", conversationMode);
+    report = async () => ({ exitCode: 0, signal: null, timedOut: false, errorCode, errorMessage });
+    try {
+      const run = await heartbeat.wakeup(f.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: conversationMode ? "issue_assigned" : "manual",
+        ...(conversationMode && { payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, conversationMode } }),
+      });
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await heartbeat.drainActiveRunExecutions();
+      const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect(captured.has(run!.id)).toBe(true);
+      expect(finished.status).toBe(errorCode ? "failed" : "succeeded");
+      expect(finished.errorCode).toBe(errorCode);
+      expect(finished.error).toBe(error);
+      const events = await db.select().from(activityLog).where(eq(activityLog.runId, run!.id));
+      expect(events.filter(row => row.action === "heartbeat.paperclip_auth_failed")).toHaveLength(errorCode ? 1 : 0);
+    } finally {
+      report = undefined;
+    }
+  }, 30_000);
+
+  it.each([
     ["rejected", "failed"],
     ["rejected with empty message", "failed"],
     ["rejected with empty message after comment", "failed"],
     ["unavailable with empty message", "failed"],
     ["open assignment", "failed"],
     ["comment", "succeeded"],
+    ["unavailable with empty message after comment", "succeeded"],
     ["done", "succeeded"],
     ["reassigned", "succeeded"],
     ["no JWT", "failed"],
@@ -330,7 +359,7 @@ describePostgres("Hermes run authentication", () => {
           status: "completed",
           paperclipAuthSelfReportIgnored: {
             errorCode,
-            reason: scenario === "comment" ? "run_jwt_used_and_run_commented" : "run_jwt_used_and_assignment_changed",
+            reason: scenario.endsWith("comment") ? "run_jwt_used_and_run_commented" : "run_jwt_used_and_assignment_changed",
           },
         });
       } else {
