@@ -84,7 +84,14 @@ export function paperclipServerAuthError(output: string) {
 
 // Only accept a diagnostic at the start of a line, optionally after a shell
 // location. A command such as "unset PAPERCLIP_API_KEY" is not a diagnostic.
-const missingVariable = /^[ \t]*(?:(?:bash|sh|zsh):(?:[ \t]*line[ \t]+\d+:|\d+:)?[ \t]*)?PAPERCLIP_(API_KEY|API_URL|RUN_ID|RUN_ENV_FILE|TASK_ID)(?:[ \t]*[:=][ \t]*|[ \t]+)(?:missing|(?:is )?unset|not set|parameter null or not set|unbound variable)[ \t]*(?=$|[.,;:!…])/gim;
+const shellLocation = /(?:bash|dash|sh|zsh):(?:[ \t]*(?:line[ \t]+)?\d+:)?/;
+const scriptLocation = /[\w.-]*\/[^:\r\n"'\x60]+:[ \t]*line[ \t]+\d+:/;
+const missingVariable = new RegExp(
+  String.raw`^[ \t]*(?:(?:${shellLocation.source}|${scriptLocation.source})[ \t]*)?` +
+    String.raw`PAPERCLIP_(API_KEY|API_URL|RUN_ID|RUN_ENV_FILE|TASK_ID)(?:[ \t]*[:=][ \t]*|[ \t]+)` +
+    String.raw`(?:missing|(?:is )?unset|not set|parameter (?:null or )?not set|unbound variable)[ \t]*(?=$|[.,;:!…])`,
+  "gim",
+);
 const missingCredentials = /Paperclip[ \t]*인증[ \t]*정보가?[ \t]*(?:없(?:습니다|음|어서?|었다|었습니다|었음|었고)|누락(?:되었습니다|되었다|되었음|됨|돼서?))(?=$|[\s.,;:!…])/i;
 
 export function paperclipAuthError(output: string, { missingKey, hasTask }: { missingKey?: boolean; hasTask?: boolean } = {}) {

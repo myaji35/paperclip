@@ -42,6 +42,10 @@ it.each([
   "PAPERCLIP_API_URL missing from docs table",
   "The guide mentions PAPERCLIP_API_KEY missing.",
   "unset PAPERCLIP_API_KEY",
+  "The guide mentions /path/s.sh: line 2: PAPERCLIP_API_KEY: unbound variable",
+  '"zsh:1: PAPERCLIP_API_KEY: parameter not set"',
+  "'/path/s.sh: line 2: PAPERCLIP_API_KEY: unbound variable'",
+  "dash: 1: PAPERCLIP_API_KEY: parameter not set?",
 ])("ignores conditional or quoted local diagnostics: %s", (output) => {
   expect(paperclipAuthError(output, { hasTask: true })).toBeUndefined();
 });
@@ -59,7 +63,13 @@ it.each([
   "PAPERCLIP_API_KEY is unset",
   "bash: PAPERCLIP_API_KEY: unbound variable",
   "sh: line 12: PAPERCLIP_API_KEY: parameter null or not set",
-  "zsh:1: PAPERCLIP_API_KEY: unbound variable",
+  "zsh:1: PAPERCLIP_API_KEY: parameter not set",
+  "dash: 1: PAPERCLIP_API_KEY: parameter not set",
+  "sh: 1: PAPERCLIP_API_KEY: parameter not set",
+  "bash: 2: PAPERCLIP_API_KEY: unbound variable",
+  "/path/s.sh: line 2: PAPERCLIP_API_KEY: unbound variable",
+  "/bin/bash: line 1: PAPERCLIP_API_KEY: unbound variable",
+  "./scripts/run.sh: line 3: PAPERCLIP_API_KEY: unbound variable",
   "Checking environment\n  PAPERCLIP_RUN_ENV_FILE missing",
 ])("recognizes a local credential diagnostic: %s", (output) => {
   expect(paperclipAuthError(output, { hasTask: true })?.errorCode).toBe("paperclip_auth_unavailable");
