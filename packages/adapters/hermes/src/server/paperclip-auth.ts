@@ -73,9 +73,9 @@ export function paperclipAuthError(output: string, { missingKey, hasTask }: { mi
       /\bPaperclip(?: API)?[\t :\-]*(?:returned |error )?(?:HTTP(?:\/\d(?:\.\d)?)? )?401\b/i.test(output)) {
     return { errorCode: "paperclip_auth_failed", errorMessage: "Paperclip rejected the run credentials." };
   }
-  const missing = /PAPERCLIP_(API_KEY|API_URL|RUN_ID|RUN_ENV_FILE|TASK_ID|WAKE_REASON|WAKE_COMMENT_ID)[\x60'" :=]*(?:missing|parameter null or not set|unbound variable|not set|unset)\b/gi;
+  const missing = /PAPERCLIP_(API_KEY|API_URL|RUN_ID|RUN_ENV_FILE|TASK_ID)[\x60'" :=]*(?:missing|parameter null or not set|unbound variable|not set|unset)\b/gi;
   for (const [, name] of output.matchAll(missing)) {
-    if (hasTask || !/^(TASK_ID|WAKE_)/i.test(name)) {
+    if (hasTask || name.toUpperCase() !== "TASK_ID") {
       missingKey = true;
       break;
     }

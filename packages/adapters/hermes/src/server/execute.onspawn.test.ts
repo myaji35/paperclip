@@ -264,16 +264,28 @@ describe("Paperclip authentication in Hermes output", () => {
   });
 
   it.each([
-    "PAPERCLIP_TASK_ID: unbound variable",
-    "PAPERCLIP_WAKE_REASON=unset",
-    "PAPERCLIP_WAKE_COMMENT_ID missing",
-  ])("checks task-scoped diagnostics with an assignment: %s", async (stdout) => {
+    ["PAPERCLIP_TASK_ID: unbound variable", "paperclip_auth_unavailable"],
+    ["PAPERCLIP_WAKE_REASON=unset", undefined],
+    ["PAPERCLIP_WAKE_COMMENT_ID missing", undefined],
+    [[
+      "PAPERCLIP_API_KEY=set",
+      "PAPERCLIP_API_URL=set",
+      "PAPERCLIP_RUN_ID=set",
+      "PAPERCLIP_TASK_ID=set",
+      "PAPERCLIP_AGENT_ID=set",
+      "PAPERCLIP_COMPANY_ID=set",
+      "PAPERCLIP_WAKE_REASON=set",
+      "PAPERCLIP_WAKE_COMMENT_ID=unset",
+    ].join("\n"), undefined],
+  ])("checks task-scoped diagnostics with an assignment: %s", async (stdout, expected) => {
     const { ctx } = makeCtx();
     vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
       exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: null, startedAt: null,
     });
     const result = await execute({ ...ctx, authToken: "fixture-credential" });
-    expect(result.errorCode).toBe("paperclip_auth_unavailable");
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBe(expected);
+    expect(Boolean(result.errorMessage)).toBe(Boolean(expected));
   });
 
   it("preserves a provider failure after a missing key diagnostic", async () => {
