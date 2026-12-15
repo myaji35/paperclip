@@ -187,6 +187,8 @@ export function collectRunFailureSecretValues(
     const publicSetting = (inherited && (
       PUBLIC_ENV_KEYS.has(key.toUpperCase()) ||
       (PUBLIC_NUMBER_ENV_KEYS.has(key.toUpperCase()) && /^\d+$/.test(value)) ||
+      // npm exec sets this default. Treating "vi" as a credential corrupts "service".
+      (key === "EDITOR" && value === "vi") ||
       (key === "BASE_URL" && value === "/") ||
       (key === "MODE" && /^(?:test|development|production)$/.test(value)) ||
       (key === "PAPERCLIP_SENTRY_RUN_FAILURES" && /^(?:off|unexpected|all)$/.test(value))
