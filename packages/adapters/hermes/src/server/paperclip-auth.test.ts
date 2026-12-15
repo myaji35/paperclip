@@ -2,9 +2,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { paperclipAuthError, withRunEnv } from "./paperclip-auth.js";
+import { cleanupRunEnvFiles, paperclipAuthError, withRunEnv } from "./paperclip-auth.js";
 
-it.skipIf(!process.getuid)("removes only expired private run files on first use", async () => {
+it.skipIf(!process.getuid)("removes only expired private run files during a sweep", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-cleanup-test-"));
   vi.stubEnv("TMPDIR", root);
   try {
@@ -21,11 +21,30 @@ it.skipIf(!process.getuid)("removes only expired private run files on first use"
       }
     }
     await fs.symlink(other, path.join(root, "paperclip-hermes-run-ABC123"));
-    await withRunEnv({ PAPERCLIP_API_KEY: "fixture" }, async () => {});
+    await cleanupRunEnvFiles(() => undefined, async () => new Set());
     expect(await fs.readdir(root)).not.toContain(path.basename(stale));
     await fs.access(path.join(fresh, "run.env"));
     await fs.access(path.join(other, "run.env"));
   } finally {
+    vi.unstubAllEnvs();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(!process.getuid).each([0o022, 0o000, 0o277])("creates a private file under umask %i", async mask => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-mode-"));
+  vi.stubEnv("TMPDIR", root);
+  const open = vi.spyOn(fs, "open");
+  const previous = process.umask(mask);
+  try {
+    const env: Record<string, string> = { PAPERCLIP_API_KEY: "fixture" };
+    await withRunEnv(env, async () => {
+      expect(open).toHaveBeenCalledWith(env.PAPERCLIP_RUN_ENV_FILE, "wx", 0o600);
+      expect((await fs.stat(env.PAPERCLIP_RUN_ENV_FILE)).mode & 0o777).toBe(0o600);
+    });
+  } finally {
+    process.umask(previous);
+    open.mockRestore();
     vi.unstubAllEnvs();
     await fs.rm(root, { recursive: true, force: true });
   }

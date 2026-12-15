@@ -1,3 +1,7 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import * as runJwtUsage from "../services/run-jwt-usage.js";
 import express from "express";
 import request from "supertest";
@@ -118,6 +122,86 @@ describePostgres("Hermes run authentication", () => {
       }
     }, 30_000);
   }
+
+  it.skipIf(!process.getuid)("reaps crashed Hermes files on the next run without exposing credentials", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "hermes-crash-"));
+    const previous = process.env.TMPDIR;
+    process.env.TMPDIR = root;
+    const warnings = vi.spyOn(logger, "warn");
+    const errors = vi.spyOn(logger, "error");
+    const original = fs.unlink.bind(fs);
+    const unlink = vi.spyOn(fs, "unlink");
+    try {
+      const owner = await seed("hermes_local", false);
+      const next = await seed("hermes_local", false);
+      const start = async () => {
+        const run = await heartbeat.wakeup(next.agentId, {
+          source: "on_demand", triggerDetail: "manual", reason: "manual",
+        });
+        await heartbeat.resumeQueuedRunsForAgent(next.companyId, next.agentId);
+        await heartbeat.drainActiveRunExecutions();
+        expect(captured.has(run!.id)).toBe(true);
+      };
+      await start();
+      const leaveFile = async (status?: string) => {
+        const id = randomUUID();
+        if (status) await db.insert(heartbeatRuns).values({
+          id, companyId: owner.companyId, agentId: owner.agentId, invocationSource: "on_demand", status,
+        });
+        const token = createLocalAgentJwt(owner.agentId, owner.companyId, "hermes_local", id)!;
+        const dir = await fs.mkdtemp(path.join(root, "paperclip-hermes-run-"));
+        const file = path.join(dir, "run.env");
+        await fs.writeFile(file, [
+          "export PAPERCLIP_API_URL='CANARY'",
+          "export PAPERCLIP_API_KEY='" + token + "'",
+          "export PAPERCLIP_RUN_ID='" + id + "'",
+        ].join("\n"), { mode: 0o600 });
+        return file;
+      };
+      const done = await leaveFile("succeeded");
+      const missing = await leaveFile();
+      const active = await leaveFile("running");
+      const oldActive = await leaveFile("running");
+      const old = new Date(Date.now() - 49 * 60 * 60 * 1000);
+      await fs.utimes(oldActive, old, old);
+      await fs.utimes(path.dirname(oldActive), old, old);
+      const failed = await leaveFile("failed");
+      const instance = process.env.PAPERCLIP_INSTANCE_ID;
+      let foreign: string;
+      try {
+        process.env.PAPERCLIP_INSTANCE_ID = randomUUID();
+        foreign = await leaveFile();
+      } finally {
+        if (instance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+        else process.env.PAPERCLIP_INSTANCE_ID = instance;
+      }
+      unlink.mockImplementation(async file => {
+        if (file === failed) throw new Error(await fs.readFile(failed, "utf8"));
+        return original(file);
+      });
+      await start();
+      await expect(fs.stat(done)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.stat(missing)).rejects.toMatchObject({ code: "ENOENT" });
+      await fs.access(active);
+      await fs.access(oldActive);
+      await fs.access(foreign);
+      await fs.access(failed);
+      expect(unlink).toHaveBeenCalledWith(failed);
+      unlink.mockImplementation(original);
+      await start();
+      await expect(fs.stat(failed)).rejects.toMatchObject({ code: "ENOENT" });
+      const logs = JSON.stringify([warnings.mock.calls, errors.mock.calls],
+        (_, value) => value instanceof Error ? value.message : value);
+      expect(/CANARY|eyJ[\w-]+\.[\w-]+\.[\w-]+/.test(logs)).toBe(false);
+    } finally {
+      unlink.mockRestore();
+      warnings.mockRestore();
+      errors.mockRestore();
+      if (previous === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previous;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("does not start JWT observation for a taskless Hermes heartbeat", async () => {
     const f = await seed("hermes_local", false);

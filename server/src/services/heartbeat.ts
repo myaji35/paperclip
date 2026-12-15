@@ -70,6 +70,7 @@ export {
 import {
   isProcessAlive,
   createHeartbeatRecovery,
+  cleanupHermesRunFiles,
 } from "./heartbeat/recovery.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
@@ -1771,6 +1772,7 @@ export function heartbeatService(
       run = claimed;
     }
 
+    await cleanupHermesRunFiles(db);
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
 
     if (

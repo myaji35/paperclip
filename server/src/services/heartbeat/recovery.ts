@@ -18,6 +18,8 @@ import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { runUsedConversationAdapter } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { cleanupRunEnvFiles } from "@paperclipai/hermes-paperclip-adapter/server";
+import { verifyLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -262,6 +264,22 @@ export const HEARTBEAT_RUN_TERMINAL_STATUSES = [
   "cancelled",
   "timed_out",
 ] as const;
+
+export async function cleanupHermesRunFiles(db: Db) {
+  try {
+    await cleanupRunEnvFiles(token => {
+      const claims = verifyLocalAgentJwt(token);
+      return claims?.adapter_type === "hermes_local" ? claims.run_id : undefined;
+    }, async ids => {
+      const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+        .from(heartbeatRuns).where(inArray(heartbeatRuns.id, ids));
+      return new Set(rows.filter(row => !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === row.status))
+        .map(row => row.id));
+    });
+  } catch {
+    // A failed lookup is not evidence that a run is missing. Retry on the next run.
+  }
+}
 
 const SESSIONED_LOCAL_ADAPTERS = new Set([
   "claude_local",
