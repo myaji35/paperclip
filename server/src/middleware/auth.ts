@@ -20,6 +20,7 @@ import {
   pickAvailableIssuePrefix,
   rekeyCompanyIssueIdentifiers,
 } from "../services/issue-prefix.js";
+import { recordRunJwtUse } from "../services/run-jwt-usage.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
@@ -483,6 +484,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      if (req.path.startsWith("/api/")) recordRunJwtUse(claims.run_id);
       next();
       return;
     }

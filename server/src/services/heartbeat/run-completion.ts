@@ -23,6 +23,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
+import { isPaperclipAuthFailure } from "../run-jwt-usage.js";
 import { logActivity } from "../activity-log.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
@@ -731,6 +732,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {
+      if (persistedRun?.status === "failed" && isPaperclipAuthFailure(persistedRun.errorCode)) {
+        await logActivity(db, {
+          companyId: run.companyId, actorType: "system", actorId: "heartbeat",
+          agentId: agent.id, runId: run.id, issueId,
+          entityType: issueId ? "issue" : "heartbeat_run", entityId: issueId ?? run.id,
+          action: "heartbeat.paperclip_auth_failed",
+          details: { errorCode: persistedRun.errorCode, adapterType: agent.adapterType },
+        }).catch((err) => logger.warn({ err, runId: run.id }, "Failed to record Paperclip authentication alert"));
+      }
       await appendRunEvent(finalizedRun, {
         eventType: "lifecycle",
         stream: "system",
@@ -915,7 +925,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       }
-      if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
+      const authFailed = isPaperclipAuthFailure(livenessRun.errorCode);
+      const retryableFailure = outcome === "failed" && !authFailed;
+      if (retryableFailure && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);
         if (policy.enabled && policy.maxAttempts > 0) {
           await scheduleBoundedRetryForRun(livenessRun, agent, {
@@ -938,12 +950,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           });
         }
       } else if (
-        outcome === "failed" &&
+        retryableFailure &&
         readTransientRecoveryContractFromRun(livenessRun)
       ) {
         await scheduleBoundedRetryForRun(livenessRun, agent);
       } else if (
-        outcome === "failed" &&
+        retryableFailure &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
       ) {
         await scheduleInteractionContinuationInfrastructureRetryIfEligible(
@@ -958,14 +970,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun);
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: conversationSettled ||
+        suppressImmediateRecovery: authFailed || conversationSettled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
           parseObject(livenessRun.contextSnapshot)
             .resumeSessionGoalHeartbeat === true,
       });
-      if (!conversationSettled) {
+      if (!authFailed && !conversationSettled) {
         await handleIssueReviewPathDisposition(livenessRun);
         if (livenessRun.runtimeMode !== "native") {
           await recovery.reconcileLegacyContinuation(livenessRun.id);
