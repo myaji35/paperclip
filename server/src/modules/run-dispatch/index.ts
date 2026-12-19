@@ -46,6 +46,7 @@ export type {
   PromoteScheduledRetryOutcome,
   CancelStaleQueuedRunOutcome,
 } from "./application/types.js";
+export { isPendingInteractionAddresseeWake } from "./adapters/postgres.js";
 export { RunDispatchApplicationError } from "./application/types.js";
 
 export type RunDispatchDeps = {

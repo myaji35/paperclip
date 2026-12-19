@@ -147,7 +147,11 @@ import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { allowsIssueInteractionWake, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import {
+  allowsIssueInteractionWake,
+  isPendingInteractionAddresseeWake,
+  wakeChatConversationsConflict,
+} from "../../modules/run-dispatch/index.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
   evaluateAgentInvokability,
@@ -3511,6 +3515,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // assignee's wake gets parked in `deferred_issue_execution`
           // forever, because the original queued holder will never run
           // (the issue's status / target now belongs to someone else).
+          // Exception: a queued `interaction_pending` wake whose pending
+          // interaction is DB-verified as addressed to the holder's agent is
+          // not stale — that addressee must still run to answer it.
           //
           // Race guard: pin the cancel UPDATE to the exact non-running
           // status we read above. A worker could transition the holder
@@ -3523,7 +3530,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             activeExecutionRun &&
             activeExecutionRun.status !== "running" &&
             issue.assigneeAgentId &&
-            activeExecutionRun.agentId !== issue.assigneeAgentId
+            activeExecutionRun.agentId !== issue.assigneeAgentId &&
+            !(activeExecutionRun.status === "queued" &&
+              activeExecutionRun.companyId === issue.companyId &&
+              activeExecutionRun.contextSnapshot?.issueId === issue.id &&
+              await isPendingInteractionAddresseeWake(tx, {
+                companyId: issue.companyId,
+                issueId: issue.id,
+                agentId: activeExecutionRun.agentId,
+                contextSnapshot: activeExecutionRun.contextSnapshot,
+              }))
           ) {
             const cancelled = await tx
               .update(heartbeatRuns)

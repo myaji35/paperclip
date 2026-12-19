@@ -14,6 +14,7 @@ import {
   issueDocuments,
   issueRelations,
   issueRecoveryActions,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
 } from "@paperclipai/db";
@@ -635,6 +636,63 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   });
 
   describe("cancelStaleQueuedRun", () => {
+    it.each([
+      { scenario: "pending addressee", allowed: true },
+      { scenario: "answered interaction", allowed: false },
+      { scenario: "different addressee", allowed: false },
+      { scenario: "different issue", allowed: false },
+      { scenario: "different company", allowed: false },
+      { scenario: "wrong wake reason", allowed: false },
+      { scenario: "malformed interaction ID", allowed: false },
+      { scenario: "issue assignee", allowed: true },
+    ])("checks commentless interaction wake for $scenario", async ({ scenario, allowed }) => {
+      const { companyId, agentId: owner } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      const recipient = randomUUID();
+      await seedAgent({ companyId, id: recipient, name: "Recipient" });
+      await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: owner });
+      let addresseeAgentId = recipient;
+      if (scenario === "different addressee") {
+        addresseeAgentId = randomUUID();
+        await seedAgent({ companyId, id: addresseeAgentId, name: "Other" });
+      }
+      const interactionIssueId = scenario === "different issue" ? randomUUID() : issueId;
+      if (interactionIssueId !== issueId) {
+        await seedIssue({ companyId, issueId: interactionIssueId, status: "in_progress", assigneeAgentId: owner });
+      }
+      const interactionId = randomUUID();
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId,
+        companyId: scenario === "different company" ? (await seedCompanyAndAgent()).companyId : companyId,
+        issueId: interactionIssueId,
+        kind: "ask_user_questions",
+        status: scenario === "answered interaction" ? "answered" : "pending",
+        createdByAgentId: owner,
+        addresseeAgentId,
+        sourceCommentId: null,
+        payload: { version: 1, questions: [{ id: "q", prompt: "Proceed?", selectionMode: "single",
+          options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] },
+      });
+      const runId = await seedRun({
+        companyId,
+        agentId: scenario === "issue assignee" ? owner : recipient,
+        contextSnapshot: {
+          issueId, taskId: issueId, sourceCommentId: null, interactionKind: "ask_user_questions",
+          interactionId: scenario === "malformed interaction ID" ? "invalid" : interactionId,
+          wakeReason: scenario === "wrong wake reason" ? "issue_assigned" : "interaction_pending",
+          source: "issue.interaction.created",
+        },
+      });
+      const result = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+        companyId, runId, expectedStatus: "queued", now: new Date(),
+      });
+      expect(result).toMatchObject(allowed
+        ? { outcome: "not_stale" }
+        : { outcome: "cancelled", errorCode: "issue_assignee_changed" });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run?.status).toBe(allowed ? "queued" : "cancelled");
+    });
+
     it.each([
       { label: "chat source", source: "chat:slack", expected: "chat:slack" },
       {

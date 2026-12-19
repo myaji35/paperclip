@@ -355,6 +355,18 @@ describe("decideQueuedRunStaleness", () => {
     expect(decision).toMatchObject({ errorCode });
   });
 
+  it.each([true, false])("checks non-assignee pending interaction authorization (%s)", (verified) => {
+    const decision = decideQueuedRunStaleness({
+      ...baseStalenessFacts(),
+      issueAssigneeAgentId: "agent-2",
+      wakeReason: "interaction_pending",
+      isPendingInteractionAddresseeWake: verified,
+    }, NOW);
+    expect(decision).toMatchObject(verified
+      ? { stale: false }
+      : { stale: true, errorCode: "issue_assignee_changed" });
+  });
+
   describe.each([
     { name: "resolved connection", isResolvedInteractionContinuation: true, wakeReason: "issue_interaction_resolved" },
     { name: "tool snapshot refresh", isResolvedInteractionContinuation: false, wakeReason: "connection_tools_updated" },
