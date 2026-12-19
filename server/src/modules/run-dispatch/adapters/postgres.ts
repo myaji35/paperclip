@@ -11,9 +11,10 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issueComments,
+  issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
-import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON } from "@paperclipai/shared";
+import { isUuidLike, ISSUE_DISPOSITION_REPAIR_RETRY_REASON } from "@paperclipai/shared";
 import { withAccountingTransaction } from "../../../services/accounting-transaction.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
@@ -105,6 +106,28 @@ type CancelSuppressedRetryInput = {
   details: Record<string, unknown>;
 };
 type CancelSuppressedRetryResult = { applied: true; run: HeartbeatRun } | { applied: false };
+
+export async function isPendingInteractionAddresseeWake(
+  db: Pick<Db, "select">,
+  input: Pick<LoadStalenessFactsInput, "companyId" | "issueId" | "agentId" | "contextSnapshot">,
+): Promise<boolean> {
+  const { wakeReason, interactionId } = input.contextSnapshot;
+  if (wakeReason !== "interaction_pending" || typeof interactionId !== "string" || !isUuidLike(interactionId)) {
+    return false;
+  }
+
+  const [match] = await db.select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(and(
+      eq(issueThreadInteractions.id, interactionId.trim()),
+      eq(issueThreadInteractions.companyId, input.companyId),
+      eq(issueThreadInteractions.issueId, input.issueId),
+      eq(issueThreadInteractions.status, "pending"),
+      eq(issueThreadInteractions.addresseeAgentId, input.agentId),
+    ))
+    .limit(1);
+  return Boolean(match);
+}
 
 const NO_REVIEW_PARTICIPANT: ReviewParticipantFacts = {
   isInReview: false,
@@ -610,6 +633,7 @@ export function createPostgresRunDispatchAdapter(
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
+      isPendingInteractionAddresseeWake: await isPendingInteractionAddresseeWake(dbOrTx, input),
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
