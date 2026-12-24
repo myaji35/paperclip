@@ -20,6 +20,7 @@
 
 import {
   SetupTokenSessionError,
+  SetupTokenReleaseError,
   SETUP_TOKEN_START_FAILED,
   SETUP_TOKEN_STORAGE_FAILED,
   createDbSetupTokenCleanupStore,
@@ -35,7 +36,7 @@ import {
 } from "./setup-token-session.js";
 import { secretService } from "./secrets.js";
 import type { environmentService } from "./environments.js";
-import type { environmentRuntimeService } from "./environment-runtime.js";
+import type { EnvironmentDriverReleaseInput, EnvironmentRuntimeDriver, environmentRuntimeService } from "./environment-runtime.js";
 import { buildLoginLeaseAcquireArgs } from "./adapter-login-lease.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -480,7 +481,7 @@ export function createProductionSetupTokenSandboxProvider(
         leaseRecords.delete(leaseId);
         const driver = deps.environmentRuntime.getDriver(leaseRecord.environment.driver);
         if (driver) {
-          await driver.releaseRunLease({
+          await releaseWithDriver(driver, {
             environment: leaseRecord.environment,
             lease: leaseRecord.lease,
             status: "released",
@@ -501,33 +502,28 @@ export function createProductionSetupTokenSandboxProvider(
    * the provider driver, so the release tears down the remote sandbox and not only
    * the database row. It fails loud when it resolves a live lease that it cannot
    * release, so the reaper keeps the durable cleanup record and retries it. It
-   * returns without an error only when the lease row is already gone, because then
-   * no sandbox remains to release.
+   * skips the driver when the row is gone or cleanup already succeeded.
    */
   async function releaseLeaseById(leaseId: string): Promise<void> {
     const lease = await deps.environments.getLeaseById(leaseId);
-    if (!lease) {
-      // The lease row is already gone. No remote sandbox remains to release, so
-      // the release is idempotent and the reaper may drop the cleanup record.
-      return;
-    }
+    if (!lease || lease.cleanupStatus === "success") return;
     const environment = lease.environmentId
       ? await deps.environments.getById(lease.environmentId)
       : null;
-    if (!environment) {
-      // The lease resolves but its environment is gone, so no driver can tear down
-      // the remote sandbox. Fail loud, so the reaper keeps the cleanup record.
-      log("[paperclip] Setup-token login: the lease environment is not found for a restart release.");
-      return failClosed();
-    }
+    if (!environment) throw new SetupTokenReleaseError("environment missing");
     const driver = deps.environmentRuntime.getDriver(environment.driver);
-    if (!driver) {
-      // No driver resolves the remote sandbox. Fail loud, so the reaper keeps the
-      // cleanup record and retries the release.
-      log("[paperclip] Setup-token login: no driver resolves the lease for a restart release.");
-      return failClosed();
+    if (!driver) throw new SetupTokenReleaseError("driver unavailable");
+    await releaseWithDriver(driver, { environment, lease, status: "released" });
+  }
+
+  async function releaseWithDriver(driver: EnvironmentRuntimeDriver, input: EnvironmentDriverReleaseInput) {
+    try {
+      const result = await driver.releaseRunLease(input);
+      if (result?.cleanupStatus !== "failed" && result?.status !== "pending_cleanup") return;
+    } catch {
+      // Provider errors may contain secrets. Report only the failed operation.
     }
-    await driver.releaseRunLease({ environment, lease, status: "released" });
+    throw new SetupTokenReleaseError("driver release failed");
   }
 }
 

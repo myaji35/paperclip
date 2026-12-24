@@ -98,30 +98,49 @@ describe("setup-token reaper", () => {
     expect(store.rows.has("live-1")).toBe(true);
   });
 
-  it("keeps the record when the release fails, then clears it on the next sweep", async () => {
+  it("backs off per row, logs once without secrets, and lets other sessions finish", async () => {
     const store = createMemoryStore();
-    store.seed({ sessionId: "orphan-2", leaseId: "lease-orphan-2", state: "failed" });
-    let attempt = 0;
+    store.seed({ sessionId: "secret-session", leaseId: "secret-lease" });
+    let now = NOW;
+    let attempts = 0;
+    const lines: string[] = [];
     const leases = createFakeLeases({
-      releaseImpl: async () => {
-        attempt += 1;
-        if (attempt === 1) throw new Error("provider down");
+      releaseImpl: async (id) => {
+        if (id === "secret-lease" && ++attempts <= 2) throw new Error("secret-token");
       },
     });
-    const reaper = createSetupTokenReaper({ store, leases, now: () => NOW });
-
-    // First sweep: the release rejects, so the record stays for a retry.
-    const first = await reaper.sweep();
-    expect(first.released).toBe(0);
-    expect(first.failed).toBe(1);
-    expect(store.rows.has("orphan-2")).toBe(true);
-
-    // Second sweep: the release confirms, so the record clears.
-    const second = await reaper.sweep();
-    expect(second.released).toBe(1);
-    expect(second.failed).toBe(0);
-    expect(leases.releaseByIdCalls).toEqual(["lease-orphan-2", "lease-orphan-2"]);
+    const reaper = createSetupTokenReaper({ store, leases, now: () => now, log: line => lines.push(line) });
+    await Promise.all([reaper.sweep(), reaper.sweep()]);
+    expect(attempts).toBe(1);
+    now += 30_000;
+    store.seed({ sessionId: "other", leaseId: "other" });
+    expect(await reaper.sweep()).toEqual({ released: 1, failed: 0 });
+    now += 30_000;
+    expect((await reaper.sweep()).failed).toBe(1);
+    now += 119_999;
+    expect((await reaper.sweep()).failed).toBe(0);
+    expect(attempts).toBe(2);
+    now += 1;
+    expect((await reaper.sweep()).released).toBe(1);
     expect(store.rows.size).toBe(0);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("lease lookup or release failed");
+    expect(lines[0]).not.toContain("secret");
+  });
+
+  it("never retries a record that is no longer reapable", async () => {
+    const store = createMemoryStore();
+    const row = store.seed({ sessionId: "session", leaseId: "lease" });
+    const leases = createFakeLeases({ releaseImpl: async () => { throw new Error(); } });
+    let now = NOW;
+    const reaper = createSetupTokenReaper({ store, leases, now: () => now });
+    await reaper.sweep();
+    now += 60_000;
+    row.state = "awaiting_code";
+    row.deadline = now + 60_000;
+    await reaper.sweep();
+    expect(leases.releaseByIdCalls).toEqual(["lease"]);
+    expect(store.rows.size).toBe(1);
   });
 
   it("reaps every reapable record in one sweep and stays idempotent on the next", async () => {

@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import {
   createDbSetupTokenCleanupStore,
+  createSetupTokenLeaseSweep,
   SetupTokenSessionService,
   SetupTokenSessionError,
   assessConfidentialStartup,
@@ -638,6 +639,18 @@ describe("SetupTokenSessionService cleanup order", () => {
 });
 
 describe("SetupTokenSessionService durable reaper", () => {
+  it("keeps a cancelled session for retry when immediate release fails", async () => {
+    const leases = new FakeLeaseManager();
+    const { service, store } = buildService({ leases });
+    const { sessionId } = await service.start(OWNER_SCOPE);
+    leases.failReleaseOnce = true;
+    await service.cancel(sessionId, OWNER_SCOPE);
+    expect(store.rows.get(sessionId)?.state).toBe("cancelled");
+    expect((await service.reap()).released).toBe(1);
+    expect(leases.releaseByIdCalls).toEqual(["lease-1"]);
+    expect(store.rows.size).toBe(0);
+  });
+
   it("replays the durable record and releases the orphaned lease after a restart", async () => {
     const store = new FakeStore();
     const leases = new FakeLeaseManager();
@@ -1472,6 +1485,28 @@ describeEmbeddedPostgres("durable setup-token cleanup store (embedded postgres)"
     const consumed = await store.consumeStoredClaim(identity);
     expect(consumed).toBeNull();
     expect((await readRow(identity.sessionId))?.boundAt).toBeNull();
+  });
+
+  it("preserves local login history and clears lease-free setup rows without a UUID lookup", async () => {
+    const store = createDbSetupTokenCleanupStore(db);
+    const scope = await seedScope();
+    const leases = new FakeLeaseManager();
+    const sweep = createSetupTokenLeaseSweep({ store, leases });
+    const local = Array.from({ length: 13 }, () => randomUUID());
+    await db.insert(adapterAuthSessions).values([...local, scope.sessionId].map(publicSessionId => ({
+      companyId: scope.companyId,
+      environmentId: scope.environmentId,
+      startedByUserId: scope.ownerUserId,
+      adapterType: "claude_local" as const,
+      publicSessionId,
+      status: "timed_out" as const,
+      connectionMethod: publicSessionId === scope.sessionId ? null : "local_subscription",
+    })));
+    expect(await sweep(Date.now())).toEqual({ released: 1, failed: 0 });
+    expect(await sweep(Date.now())).toEqual({ released: 0, failed: 0 });
+    expect(leases.releaseByIdCalls).toEqual([]);
+    expect(await readRow(scope.sessionId)).toBeUndefined();
+    expect(await db.select().from(adapterAuthSessions)).toHaveLength(13);
   });
 
   it("lists terminal, expired, and consumed records but not a live stored claim", async () => {
