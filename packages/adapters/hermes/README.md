@@ -165,11 +165,14 @@ The local adapter discards inherited and `config.env` values for `PAPERCLIP_TASK
 
 For `hermes_local` with a same-host session gateway, the adapter creates a
 private temporary directory per authenticated invocation and removes the
-0600 shell file on exit. On POSIX hosts each local Hermes run also checks for files
+0600 shell file on exit. On POSIX hosts the Paperclip server checks its own
+temporary directory at the start of each local Hermes run for files
 left after a crash. A valid local Hermes JWT identifies the run. A terminal
 or missing database row permits immediate removal. Active runs keep their
 files. The 48-hour fallback covers old files without a verifiable token.
-A failed database lookup defers cleanup until the next local Hermes run.
+The standalone adapter does not perform this 48-hour cleanup.
+If the database lookup fails or takes longer than five seconds, the server
+defers cleanup until the next local Hermes run.
 A single warning reports only the failure count for the sweep.
 
 Each fresh or resumed turn assigns the current

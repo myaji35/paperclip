@@ -265,17 +265,29 @@ export const HEARTBEAT_RUN_TERMINAL_STATUSES = [
   "timed_out",
 ] as const;
 
-export async function cleanupHermesRunFiles(db: Db) {
+export async function cleanupHermesRunFiles(db: Db, { lookupTimeoutMs = 5000 } = {}) {
   let failureCount: number;
   try {
     failureCount = await cleanupRunEnvFiles(token => {
       const claims = verifyLocalAgentJwt(token);
       return claims?.adapter_type === "hermes_local" ? claims.run_id : undefined;
     }, async ids => {
-      const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
-        .from(heartbeatRuns).where(inArray(heartbeatRuns.id, ids));
-      return new Set(rows.filter(row => !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === row.status))
-        .map(row => row.id));
+      // Bound startup waiting. A late query result must never resume the deletion loop.
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const rows = await Promise.race([
+          db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+            .from(heartbeatRuns).where(inArray(heartbeatRuns.id, ids)),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Hermes cleanup lookup timed out")), lookupTimeoutMs);
+            timer.unref();
+          }),
+        ]);
+        return new Set(rows.filter(row => !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === row.status))
+          .map(row => row.id));
+      } finally {
+        clearTimeout(timer);
+      }
     });
   } catch {
     // A failed scan or lookup is one failed sweep. Never log the exception.
