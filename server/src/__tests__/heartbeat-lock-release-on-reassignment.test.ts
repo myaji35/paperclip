@@ -10,6 +10,7 @@ import {
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
 import {
@@ -159,6 +160,67 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     };
   }
 
+  async function wakeBusyReviewer(companyId: string, reviewerAgentId: string, issueId: string) {
+    // Keep the reviewer's queue from auto-claiming/executing the new run
+    // during this unit test, matching the pattern used for the sibling
+    // reassignment scenario in heartbeat-retry-scheduling.test.ts: cap
+    // concurrency at 1, then occupy that one slot with a busy run.
+    await db
+      .update(agents)
+      .set({
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      })
+      .where(eq(agents.id, reviewerAgentId));
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: reviewerAgentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "running",
+      contextSnapshot: { wakeReason: "test_busy_slot" },
+      startedAt: new Date(),
+    });
+
+    return heartbeat.wakeup(reviewerAgentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+      requestedByActorType: "user",
+      requestedByActorId: "local-board",
+    });
+  }
+
+  it("preserves a queued confirmation addressee when the assignee wakes", async () => {
+    const { companyId, coderAgentId, reviewerAgentId, issueId, holderRunId } =
+      await seedCrossAgentScenario({ holderStatus: "queued" });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      createdByAgentId: reviewerAgentId,
+      addresseeAgentId: coderAgentId,
+      sourceCommentId: null,
+      payload: { version: 1, prompt: "Proceed?" },
+    });
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: {
+        issueId, taskId: issueId, interactionId, interactionKind: "request_confirmation",
+        sourceCommentId: null, wakeReason: "interaction_pending", source: "issue.interaction.created",
+      },
+    }).where(eq(heartbeatRuns.id, holderRunId));
+
+    const followup = await wakeBusyReviewer(companyId, reviewerAgentId, issueId);
+    const [holder] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, holderRunId));
+    expect(holder).toMatchObject({ status: "queued", errorCode: null });
+    expect(followup).toBeNull();
+  });
+
   it("defers a cross-agent wake while the holder is still running and leaves the holder alone", async () => {
     const { coderAgentId, reviewerAgentId, issueId, holderRunId, wakeupRequestId } =
       await seedCrossAgentScenario({ holderStatus: "running" });
@@ -301,37 +363,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const { companyId, coderAgentId, reviewerAgentId, issueId, holderRunId } =
       await seedCrossAgentScenario({ holderStatus: "queued" });
 
-    // Keep the reviewer's queue from auto-claiming/executing the new run
-    // during this unit test, matching the pattern used for the sibling
-    // reassignment scenario in heartbeat-retry-scheduling.test.ts: cap
-    // concurrency at 1, then occupy that one slot with a busy run.
-    await db
-      .update(agents)
-      .set({
-        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
-      })
-      .where(eq(agents.id, reviewerAgentId));
-    await db.insert(heartbeatRuns).values({
-      id: randomUUID(),
-      companyId,
-      agentId: reviewerAgentId,
-      invocationSource: "automation",
-      triggerDetail: "system",
-      status: "running",
-      contextSnapshot: { wakeReason: "test_busy_slot" },
-      startedAt: new Date(),
-    });
-
-    const heartbeat = heartbeatService(db);
-    const newAssigneeRun = await heartbeat.wakeup(reviewerAgentId, {
-      source: "automation",
-      triggerDetail: "system",
-      reason: "issue_assigned",
-      payload: { issueId },
-      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
-      requestedByActorType: "user",
-      requestedByActorId: "local-board",
-    });
+    const newAssigneeRun = await wakeBusyReviewer(companyId, reviewerAgentId, issueId);
 
     expect(newAssigneeRun).not.toBeNull();
     expect(newAssigneeRun?.agentId).toBe(reviewerAgentId);
