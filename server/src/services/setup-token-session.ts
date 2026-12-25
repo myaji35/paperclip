@@ -1487,7 +1487,10 @@ function toCleanupRecord(row: AdapterAuthSessionRow): SetupTokenCleanupRecord {
 
 // Local subscription logins share claude_local and terminal statuses, but
 // their history belongs to local-ai-login. Older setup-token rows have NULL.
-const setupTokenMethod = sql`${adapterAuthSessions.connectionMethod} is distinct from 'local_subscription'`;
+// Use a function to avoid evaluating the table when the module loads.
+function setupTokenMethod() {
+  return sql`${adapterAuthSessions.connectionMethod} is distinct from 'local_subscription'`;
+}
 
 /**
  * The database scope predicate. It matches the company, the owner, the adapter,
@@ -1497,7 +1500,7 @@ const setupTokenMethod = sql`${adapterAuthSessions.connectionMethod} is distinct
  */
 function setupTokenScopeMatch(identity: SetupTokenCleanupIdentity) {
   return and(
-    setupTokenMethod,
+    setupTokenMethod(),
     eq(adapterAuthSessions.publicSessionId, identity.sessionId),
     eq(adapterAuthSessions.companyId, identity.companyId),
     eq(adapterAuthSessions.startedByUserId, identity.ownerUserId),
@@ -1602,7 +1605,7 @@ export function createDbSetupTokenCleanupStore(db: Db): SetupTokenCleanupStore {
         .from(adapterAuthSessions)
         .where(
           and(
-            setupTokenMethod,
+            setupTokenMethod(),
             eq(adapterAuthSessions.adapterType, SETUP_TOKEN_ADAPTER_TYPE),
             or(
               inArray(adapterAuthSessions.status, [...SETUP_TOKEN_TERMINAL_STATES]),
@@ -1663,7 +1666,7 @@ export function createDbSetupTokenCleanupStore(db: Db): SetupTokenCleanupStore {
         .from(adapterAuthSessions)
         .where(
           and(
-            setupTokenMethod,
+            setupTokenMethod(),
             eq(adapterAuthSessions.companyId, key.companyId),
             eq(adapterAuthSessions.startedByUserId, key.ownerUserId),
             eq(adapterAuthSessions.adapterType, key.adapterType as AgentAdapterType),
