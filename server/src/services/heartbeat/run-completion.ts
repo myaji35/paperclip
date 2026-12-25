@@ -392,6 +392,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       processRunCancellationSettlements.get(run.id) ??
       failedProcessRunCancellations.get(run.id);
     await processCancellation?.settled;
+    const authFailure = isPaperclipAuthFailure(adapterResult.errorCode);
     let outcome: RunSessionOutcome;
     const latestRun = await getRun(run.id);
     if (isHeartbeatRunTerminalStatus(latestRun?.status)) {
@@ -413,6 +414,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       outcome = "cancelled";
     } else if (
       (adapterResult.exitCode ?? 0) === 0 &&
+      !authFailure &&
       !adapterResult.errorMessage &&
       !adapterResult.signal &&
       !processCancellation?.failed
@@ -441,13 +443,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       usageBasis: adapterResult.usageBasis ?? null,
     });
     const normalizedUsage = sessionUsageResolution.normalizedUsage;
+    const adapterErrorMessage =
+      outcome === "failed" && authFailure && !adapterResult.errorMessage
+        ? adapterResult.errorCode === "paperclip_auth_failed"
+          ? "Paperclip rejected the run credentials."
+          : "Paperclip credentials are unavailable to Hermes tools."
+        : adapterResult.errorMessage;
     const runErrorMessage =
       outcome === "cancelled"
         ? redactCurrentUserText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled", currentUserRedactionOptions)
         : outcome === "succeeded"
           ? null
           : redactCurrentUserText(
-              adapterResult.errorMessage ??
+              adapterErrorMessage ??
                 (outcome === "timed_out" ? "Timed out" : "Adapter failed"),
               currentUserRedactionOptions,
             );
