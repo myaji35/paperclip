@@ -708,6 +708,19 @@ orphan recovery.
 pnpm exec vitest run server/src/services/heartbeat/agent-status.test.ts server/src/__tests__/heartbeat-agent-status-recovery.test.ts
 ```
 
+## Setup-token login cleanup
+
+The setup-token reaper skips local subscription login history, even when a
+Claude login times out. It checks terminal, expired, or consumed setup-token
+sessions at startup and on each scheduler tick. It clears a cleanup record
+without calling a driver if the lease reference is empty, the lease is gone,
+or cleanup already succeeded.
+
+A failed release keeps its record. The reaper logs a fixed reason once per
+failure sequence and retries after one minute, doubling the delay up to 30
+minutes. Each retry checks eligibility again. Restarting the server resets
+the in-memory delays and checks outstanding records immediately.
+
 ## Test Commands
 
 The [feature map](../maps/feature-map/README.md) is an optional reference for user

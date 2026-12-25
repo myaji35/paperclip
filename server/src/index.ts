@@ -1589,7 +1589,7 @@ async function startServerWithDatabaseTeardown(
     const logSetupTokenReaperResult = (
       result: Awaited<ReturnType<typeof setupTokenReaper.sweep>>,
     ) => {
-      if (result.released > 0 || result.failed > 0) {
+      if (result.released > 0) {
         logger.info(result, "setup-token login reaper released leases");
       }
     };

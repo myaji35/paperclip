@@ -547,6 +547,26 @@ describe("production sandbox provider", () => {
     }
   });
 
+  it("retries unconfirmed cleanup and skips missing or already cleaned leases", async () => {
+    const releaseRunLease = vi.fn(async () => ({ status: "released", cleanupStatus: "failed" }));
+    const getById = vi.fn(async () => ({ driver: "sandbox" }) as never);
+    const provider = createProductionSetupTokenSandboxProvider({
+      environments: {
+        getById,
+        getLeaseById: async (id) => id === "gone" ? null : {
+          id, environmentId: "env", cleanupStatus: id === "done" ? "success" : "failed",
+        } as never,
+        releaseLease: vi.fn(),
+      },
+      environmentRuntime: { acquireRunLease: vi.fn(), getDriver: () => ({ releaseRunLease }) as never },
+    });
+    await provider.release("gone");
+    await provider.release("done");
+    expect(getById).not.toHaveBeenCalled();
+    await expect(provider.release("retry")).rejects.toThrow("driver release failed");
+    expect(releaseRunLease).toHaveBeenCalledTimes(1);
+  });
+
   it("runs the provider driver release by id for a fresh instance with an empty lease map", async () => {
     // A fresh provider instance holds no in-memory lease record, as after a
     // restart. The release must resolve the stored lease and its environment and

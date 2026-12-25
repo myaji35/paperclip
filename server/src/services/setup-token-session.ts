@@ -39,8 +39,7 @@ import type { AgentAdapterType } from "@paperclipai/shared";
 
 // The setup-token login flow supports only the `claude_local` adapter. The
 // unified `adapter_auth_sessions` table also holds the Codex device-login rows,
-// so every store scan filters by this adapter to reach only the setup-token
-// rows.
+// so scans also exclude local subscription attempts on the same adapter.
 //
 // Three consumers share this one constant, and they must change together:
 //   1. The start-route guard in `agents.ts`, which rejects a request for any
@@ -313,42 +312,62 @@ export interface SetupTokenReapResult {
   failed: number;
 }
 
-/**
- * The shared setup-token reap logic. It reads the durable store and releases any
- * lease whose session is terminal, past its deadline, or already consumed. It
- * runs after a restart and on the scheduler interval, so it frees a lease that a
- * crash left behind (SR-4). A release failure stays retryable: the sweep leaves
- * the record for a later run. The standalone reaper and the in-flight session
- * service both call this function, so both flows use one reap convention.
- */
-export async function reapSetupTokenLeases(
-  deps: {
-    store: Pick<SetupTokenCleanupStore, "listReapable" | "remove">;
-    leases: Pick<SetupTokenLeaseManager, "releaseById">;
-    log?: (line: string) => void;
-  },
-  now: number,
-): Promise<SetupTokenReapResult> {
-  const log = deps.log ?? (() => {});
-  const records = await deps.store.listReapable(now);
-  let released = 0;
-  let failed = 0;
-  for (const record of records) {
-    try {
-      await deps.leases.releaseById(record.leaseId);
-      await deps.store.remove({
-        sessionId: record.sessionId,
-        companyId: record.companyId,
-        ownerUserId: record.ownerUserId,
-        adapterType: record.adapterType,
-      });
-      released += 1;
-    } catch {
-      failed += 1;
-      log("[paperclip] Setup-token reaper: a lease release failed; it stays retryable.");
-    }
+// Only fixed reasons cross the log boundary. Driver and database exceptions
+// can contain credentials, query parameters, or login URLs.
+export class SetupTokenReleaseError extends Error {
+  constructor(readonly reason: "environment missing" | "driver unavailable" | "driver release failed") {
+    super(reason);
   }
-  return { released, failed };
+}
+
+/** Each reaper owns its retry schedule. A restart immediately checks durable rows again. */
+export function createSetupTokenLeaseSweep(deps: {
+  store: Pick<SetupTokenCleanupStore, "listReapable" | "remove">;
+  leases: Pick<SetupTokenLeaseManager, "releaseById">;
+  log?: (line: string) => void;
+}) {
+  const retries = new Map<string, { next: number; delay: number }>();
+  let running: Promise<SetupTokenReapResult> | undefined;
+
+  async function sweep(now: number): Promise<SetupTokenReapResult> {
+    const records = await deps.store.listReapable(now);
+    // Re-read eligibility on every sweep. Never retry from a cached record.
+    const eligible = new Set(records.map((record) => record.sessionId));
+    for (const id of retries.keys()) {
+      if (!eligible.has(id)) retries.delete(id);
+    }
+    let released = 0;
+    let failed = 0;
+    for (const record of records) {
+      const retry = retries.get(record.sessionId);
+      if (retry && now < retry.next) continue;
+      let stage = "lease lookup or release failed";
+      try {
+        if (record.leaseId.trim()) await deps.leases.releaseById(record.leaseId);
+        stage = "cleanup record removal failed";
+        await deps.store.remove({
+          sessionId: record.sessionId,
+          companyId: record.companyId,
+          ownerUserId: record.ownerUserId,
+          adapterType: record.adapterType,
+        });
+        retries.delete(record.sessionId);
+        released += 1;
+      } catch (error) {
+        failed += 1;
+        const delay = Math.min((retry?.delay ?? 30_000) * 2, 30 * 60_000);
+        retries.set(record.sessionId, { next: now + delay, delay });
+        if (!retry) {
+          const reason = error instanceof SetupTokenReleaseError ? error.reason : stage;
+          deps.log?.(`[paperclip] Setup-token reaper: ${reason}. Retrying with backoff.`);
+        }
+      }
+    }
+    return { released, failed };
+  }
+
+  // The scheduler can tick while a slow provider release is still pending.
+  return (now: number) => running ??= sweep(now).finally(() => { running = undefined; });
 }
 
 /** A per-key start rate limiter. It matches the invite-rate-limit shape. */
@@ -738,6 +757,7 @@ function defaultSessionId(): string {
  * per owner, per agent, and per company, and it rate-limits the start path.
  */
 export class SetupTokenSessionService {
+  private readonly sweep: ReturnType<typeof createSetupTokenLeaseSweep>;
   private readonly sessions = new Map<string, StoredSession>();
   // The live reservation counts per slot and per company. The start path reads
   // and increments these synchronously before the first `await`, so the cap
@@ -758,6 +778,7 @@ export class SetupTokenSessionService {
   private readonly log: (line: string) => void;
 
   constructor(options: SetupTokenSessionServiceOptions) {
+    this.sweep = createSetupTokenLeaseSweep(options);
     this.factory = options.factory;
     this.leases = options.leases;
     this.store = options.store;
@@ -957,19 +978,8 @@ export class SetupTokenSessionService {
         signal: abort.signal,
       });
     } catch {
-      // The factory could not start the process. Release the lease, drop the
-      // durable record, roll back the reservation, then return a fixed,
-      // non-secret error.
-      await this.releaseLeaseSafely(lease);
-      await this.store
-        .remove({
-          sessionId,
-          companyId: scope.companyId,
-          ownerUserId: scope.ownerUserId,
-          adapterType: scope.adapterType,
-        })
-        .catch(() => {});
-      this.releaseReservation(reservation);
+      // Keep the durable row for the reaper if the release fails.
+      await this.runCleanup(session, "failed");
       throw new SetupTokenSessionError(503, SETUP_TOKEN_START_FAILED);
     }
 
@@ -1371,7 +1381,7 @@ export class SetupTokenSessionService {
         this.log("[paperclip] Setup-token session: the cleanup record update failed; it stays retryable.");
       }
     }
-    await this.releaseLeaseSafely(session.lease);
+    const released = await this.releaseLeaseSafely(session.lease);
     if (storedClaim) {
       // Keep the durable row as the stored-session claim. Retain the in-memory
       // session for the owner to read the completion one time.
@@ -1379,12 +1389,13 @@ export class SetupTokenSessionService {
       if (typeof session.retentionTimer.unref === "function") session.retentionTimer.unref();
       return;
     }
+    this.sessions.delete(session.id);
+    if (!released) return;
     try {
       await this.store.remove(this.identityOf(session));
     } catch {
       this.log("[paperclip] Setup-token session: the cleanup record removal failed; it stays retryable.");
     }
-    this.sessions.delete(session.id);
   }
 
   /**
@@ -1402,13 +1413,15 @@ export class SetupTokenSessionService {
     this.sessions.delete(sessionId);
   }
 
-  private async releaseLeaseSafely(lease: SetupTokenLease): Promise<void> {
+  private async releaseLeaseSafely(lease: SetupTokenLease): Promise<boolean> {
     try {
       await this.leases.release(lease);
+      return true;
     } catch {
       // The lease release stays retryable and alertable. The startup reaper
       // releases any lease that a crash or a failure left behind.
       this.log("[paperclip] Setup-token session: the lease release failed; the reaper retries it.");
+      return false;
     }
   }
 
@@ -1417,10 +1430,10 @@ export class SetupTokenSessionService {
    * session is terminal or past its deadline. It runs after a restart, so it
    * frees a lease that a crash left behind (SR-4). A release failure stays
    * retryable: the reaper leaves the record for a later run. The standalone
-   * scheduled reaper calls the same {@link reapSetupTokenLeases} logic.
+   * scheduled reaper calls the same {@link createSetupTokenLeaseSweep} logic.
    */
   async reap(now: number = this.now()): Promise<SetupTokenReapResult> {
-    return reapSetupTokenLeases({ store: this.store, leases: this.leases, log: this.log }, now);
+    return this.sweep(now);
   }
 
   /**
@@ -1472,6 +1485,13 @@ function toCleanupRecord(row: AdapterAuthSessionRow): SetupTokenCleanupRecord {
   };
 }
 
+// Local subscription logins share claude_local and terminal statuses, but
+// their history belongs to local-ai-login. Older setup-token rows have NULL.
+// Use a function to avoid evaluating the table when the module loads.
+function setupTokenMethod() {
+  return sql`${adapterAuthSessions.connectionMethod} is distinct from 'local_subscription'`;
+}
+
 /**
  * The database scope predicate. It matches the company, the owner, the adapter,
  * and the public session id, so no write ever addresses a row by the session id
@@ -1480,6 +1500,7 @@ function toCleanupRecord(row: AdapterAuthSessionRow): SetupTokenCleanupRecord {
  */
 function setupTokenScopeMatch(identity: SetupTokenCleanupIdentity) {
   return and(
+    setupTokenMethod(),
     eq(adapterAuthSessions.publicSessionId, identity.sessionId),
     eq(adapterAuthSessions.companyId, identity.companyId),
     eq(adapterAuthSessions.startedByUserId, identity.ownerUserId),
@@ -1584,6 +1605,7 @@ export function createDbSetupTokenCleanupStore(db: Db): SetupTokenCleanupStore {
         .from(adapterAuthSessions)
         .where(
           and(
+            setupTokenMethod(),
             eq(adapterAuthSessions.adapterType, SETUP_TOKEN_ADAPTER_TYPE),
             or(
               inArray(adapterAuthSessions.status, [...SETUP_TOKEN_TERMINAL_STATES]),
@@ -1644,6 +1666,7 @@ export function createDbSetupTokenCleanupStore(db: Db): SetupTokenCleanupStore {
         .from(adapterAuthSessions)
         .where(
           and(
+            setupTokenMethod(),
             eq(adapterAuthSessions.companyId, key.companyId),
             eq(adapterAuthSessions.startedByUserId, key.ownerUserId),
             eq(adapterAuthSessions.adapterType, key.adapterType as AgentAdapterType),

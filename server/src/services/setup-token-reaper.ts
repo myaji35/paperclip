@@ -2,7 +2,7 @@ import type { Db } from "@paperclipai/db";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
 import {
-  reapSetupTokenLeases,
+  createSetupTokenLeaseSweep,
   type SetupTokenCleanupStore,
   type SetupTokenLeaseManager,
   type SetupTokenReapResult,
@@ -39,12 +39,13 @@ export interface SetupTokenReaperDeps {
 /**
  * Builds the standalone setup-token reaper. One sweep reaps every reapable
  * record: it releases the lease and clears the row. A failed release stays
- * retryable, so the next sweep retries it.
+ * retryable, with a capped exponential delay.
  */
 export function createSetupTokenReaper(deps: SetupTokenReaperDeps) {
   const now = deps.now ?? Date.now;
+  const reap = createSetupTokenLeaseSweep(deps);
   async function sweep(): Promise<SetupTokenReapResult> {
-    return reapSetupTokenLeases({ store: deps.store, leases: deps.leases, log: deps.log }, now());
+    return reap(now());
   }
   return { sweep };
 }
